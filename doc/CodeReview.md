@@ -2,18 +2,31 @@
 
 ## Abstract
 
-This document describes how the Tock [core working group](./wg/core/README.md)
-merges pull requests for the main Tock repository.
+This document describes how pull requests to the main Tock repository are
+reviewed and merged: what authors can expect, what reviewers are responsible
+for, and how to tell when a pull request can be merged. These are the rules of
+the Tock [core working group](./wg/core/README.md). They are also the rules
+for any other [working group](./wg/README.md) that has not adopted its own in
+its charter.
 
 <!-- npm i -g markdown-toc; markdown-toc -i CodeReview.md -->
 
 <!-- toc -->
 
-- [Introduction](#introduction)
-- [Pull Requests](#pull-requests)
-  * [Significant pull requests](#significant-pull-requests)
-  * [Upkeep pull requests](#upkeep-pull-requests)
-- [Continuous Integration](#continuous-integration)
+- [Related Documents](#related-documents)
+- [For Pull Request Authors](#for-pull-request-authors)
+- [Who Can Merge a Pull Request](#who-can-merge-a-pull-request)
+- [Review Levels](#review-levels)
+  * [Choosing a Level](#choosing-a-level)
+- [Obligations](#obligations)
+- [Approvals](#approvals)
+- [Last-Call](#last-call)
+- [Merging](#merging)
+- [Shepherds](#shepherds)
+- [Pull Request States](#pull-request-states)
+  * [Clocks](#clocks)
+- [Closing Pull Requests](#closing-pull-requests)
+- [Labels](#labels)
 - [Comments and Review Criteria](#comments-and-review-criteria)
   * [General Review Principles](#general-review-principles)
   * [`unsafe` Code](#unsafe-code)
@@ -25,141 +38,224 @@ merges pull requests for the main Tock repository.
     + [Boards](#boards)
     + [Arch](#arch)
     + [Libraries](#libraries)
-- [Reviews](#reviews)
 - [Other Tock Repositories](#other-tock-repositories)
-  * [Userland Repositories](#userland-repositories)
-  * [Tertiary Repositories](#tertiary-repositories)
 
 <!-- tocstop -->
 
-## Introduction
+## Related Documents
 
-As Tock supports more chips and services, changes to core interfaces or
-capsules will increasingly trigger bugs or integration problems. This
-document describes the process by which pull requests for the main
-Tock repository are handled. This process is not set in stone, and may
-change as problems or issues arise.
+- [Contributing](../.github/CONTRIBUTING.md): how to prepare and submit a
+  pull request, including Tock's [AI policy](../.github/CONTRIBUTING.md#ai-policy).
+- [Code Goals](CodeGoals.md) and [Style](Style.md): what Tock code should look
+  like.
+- [Unsafe Code in Tock](UnsafeCode.md): requirements for `unsafe` code and
+  Safety comments.
+- [Tock Continuous Integration](CI.md): how CI is organized and how to run it
+  locally.
 
-Active development occurs on the master branch. Periodic releases (discussed
-more below) are made on branches.
+## For Pull Request Authors
 
-## Pull Requests
+Before asking for review, an author should:
 
-Any pull request against the master branch is reviewed by the core Tock
-team. Pull requests fall into two general categories:
+- fill in the pull request template, including the AI use section;
+- run `make prepush` locally; and
+- make sure the pull request passes CI. Except for drafts, reviewers may wait
+  for CI to pass before reviewing in depth.
 
-1. **Upkeep pull requests** involve minor changes to existing implementations.
-   Examples of upkeep requests involve bug fixes, documentation (that isn't
-   specification), or minor reimplementations of existing modules.
-1. **Significant pull requests** involve new modules, significant
-   re-implementations, new traits, new kernel components, or changes to the
-   build system.
+In return, every pull request has a [shepherd](#shepherds) who is responsible
+for moving it toward a decision. The shepherd is the author's point of
+contact: ask them if it is unclear what the pull request is waiting on.
 
-Whether a pull request is upkeep or significant is based not only on the
-magnitude of the change but also what sort of code is changed. For example,
-bug fixes that are considered upkeep for a non-critical capsule might be
-considered significant for kernel code, because the kernel code affects
-everything and has more potential edge cases.
+When a reviewer asks for changes, the pull request is marked
+`waiting-on-author`. If the author does not respond, it is closed after the
+period in [Clocks](#clocks). A closed pull request can always be reopened.
 
-The core team decides whether a pull request is upkeep or significant. The
-first person to look at the pull request can decide, or defer based on
-other core member feedback. Pull requests by a member of the core team need
-to be reviewed by a different member of the core team. If a team member
-decides that a pull request is significant but another team member decided
-it was upkeep and merged it, then the merging team member is responsible for
-backing out the merge and resolving the discussion. Any team member
-can decide that a pull request is significant. The assumption is that the
-core team will have good consensus on the boundary between upkeep vs.
-significant, but that specialized knowledge means that some team members will
-see implications that others may not.
+## Who Can Merge a Pull Request
 
-Core team members can change their votes at any time, based on discussion,
-changes, or further thought.
+Working groups have [purview](./wg/README.md) over parts of the repository,
+listed in their charters and in `.github/labeler.yml`. A pull request can be
+merged when either of these holds, whichever happens first:
 
-### Significant pull requests
+1. it meets the merge rules of every working group whose purview it touches;
+   or
+2. it meets the core working group's rules in this document.
 
-These PRs require review by the entire core team. Each
-core team member is expected to respond within one week. There are three
-possible responses:
+Changes outside every working group's purview follow the core working group's
+rules. When the core working group merges a pull request within another
+working group's purview, it should still request that group's review.
 
-  - **Accept**, which means the pull request should be accepted (perhaps
-    with some minor tweaks, as per comments).
-  - **No Comment**, which means the pull request is fine but the member
-    does not promote it.
-  - **Discuss**, which means the pull request needs to be discussed by the
-    core team before considering merging it.
+## Review Levels
 
-Significant pull requests are relatively uncommon, however, they will generally
-require extensive discussion and several revisions from the pull request author
-or other contributors. Significant PRs are often discussed during working group
-meetings, with feedback captured in meeting notes and commonly summarized in a
-comment on the PR thread. While the goal is for all significant PRs to receive a
-full core team review, sometimes members are unavailable for extended periods,
-in which case a subset of the core team may elect to merge a significant PR.
+Every pull request has one review level. The level sets how many approvals
+are needed and whether there is a waiting period. A pull request without a
+level label is treated as **moderate**.
 
-### Upkeep pull requests
+| Level | Typical changes | Requirements |
+|---|---|---|
+| `trivial` | No change in behavior: typos in comments or documentation, formatting, lint-only fixes, reformatted Safety comments, working group notes, editorial TRD fixes, mechanical changes whose equivalence is verified (for example, a compiler-checked rename). | 1 approval. |
+| `minor` | Small changes that are easy to reason about and have limited reach: an obvious bug fix in non-critical code, tests, components, board changes that are compiler-checked refactors, tool or version bumps, small documentation updates, small CI test fixes, kernel changes that touch no invariant and add no export. | 1 approval from someone other than the author. |
+| `moderate` | A new capsule; a chip peripheral driver or HIL implementation; a new board; behavior changes to Tier 1 boards; a `SyscallDriver` interface change; new CI jobs or harnesses; changes with a RAM or flash cost across many boards; changes that need platform or subsystem expertise to review. | 2 approvals. An author who is a core working group member (or a member of the working group whose purview the change is in) counts as one. |
+| `major` | Changes to a kernel invariant, or a new kernel export or capability; new or changed HIL traits; process loading, context switching, memory protection, or the scheduler; a new subsystem; cross-cutting refactors that are not verifiably mechanical; draft TRDs. | 2 approvals from people other than the author, including one from someone with expertise in the affected area, and a [last-call](#last-call). |
+| `consensus` | Adopting or changing the normative content of a TRD; the system call ABI; project policy documents (including this one, `CONTRIBUTING.md`, `ExternalDependencies.md`, and working group charters); new external dependencies; removing features or subsystems; project-wide direction. | Agreement of the core working group: a last-call of at least one week that includes a core working group call, or approval from every core working group member, whichever happens first. |
 
-These pull requests are more informally handled compared to significant pull
-requests. Commonly, upkeep pull requests fall into one of three groups:
+### Choosing a Level
 
-1. Very minor: these PRs fix typos, improve a comment, fix formatting, fix a
-   clippy lint, or make other inconsequential changes that do not affect the
-   code or are trivial to reason about.
-2. Minor: these PRs edit only a handful of lines of code to improve clarity, fix
-   an obvious bug, add functionality to a Tier 2 or 3 board, update the version
-   of a tool, add a component, add a test, or make other changes that are
-   straightforward to understand and reason about, do not make changes to the
-   kernel crate or depend on any specific hardware functionality, and are
-   limited in the scope of Tock code that is impacted.
-3. Moderate: these PRs add a new capsule, make minor modifications to the kernel
-   crate, modify a Tier 1 board, implement a HIL for a chip, modify existing
-   chip code based on how the hardware functions, modify the logic for an
-   intricate capsule, change a `SyscallDriver` interface, or make other changes
-   that could have impact to many Tock subsystems or users, require expertise in
-   a particular platform or subsystem to review, or add a moderate amount of new
-   code to Tock.
+- The level is set by the most critical code whose guarantees the change can
+  affect, not by the size of the change or the files it touches. A one-line
+  change to a chip's alarm driver can affect the correctness of the kernel's
+  virtual alarm.
+- Only the pull request's own commits count. If it is stacked on another pull
+  request, label it as if the other were already merged.
+- Pull requests into a feature branch follow the rules agreed for that branch.
+- Any core working group member can raise a pull request's level. Lowering a
+  level needs the agreement of whoever raised it.
+- A pull request merged with one approval must carry the `minor` or `trivial`
+  label, applied by the approver.
 
-These groups are not generally explicitly distinguished but instead are
-understood by core team members based on experience and discussion.
+## Obligations
 
-Generally, very minor PRs will be handled and merged by the first core team
-member that reviews the PR. These are typically merged immediately to avoid
-unnecessary time spent reviewing very minor changes.
+Obligations are additional requirements that apply regardless of level. A new
+chip may be `moderate` and still carry `unsafe:local`.
 
-Generally, minor PRs will be reviewed by two core team members, and if neither
-reviewer has any comments the second reviewer will merge the PR.
+- `unsafe:local`: the change adds, modifies, or removes `unsafe` code whose
+  soundness argument is self-contained and affects only users of that chip,
+  board, or module (for example, MMIO register setup or board startup), or
+  changes only Safety comments. One of the approvals must check the `unsafe`
+  code and its Safety comments against [Unsafe Code in Tock](UnsafeCode.md).
+- `unsafe:contract`: the change defines or changes a `# Safety` contract, adds
+  or changes `unsafe` code in kernel, arch, or shared code that other code
+  relies on for soundness, or changes something existing `unsafe` code relies
+  on. One of the approvals must be a soundness review: the approver reviews
+  the change for soundness specifically and says so in the approval.
 
-Generally, moderate PRs will reviewed by at least two core team members and left
-open for several business days to leave time for any core team member to raise
-any potential issues. In the case that a moderate PR modifies specific
-subsystems, the PR will likely be left open until the core team member most
-familiar with that subsystem is able to review the PR. After two approval
-reviews with all comments addressed, the PR will often be tagged "last call",
-starting a roughly 24 hour clock for any last-chance reviews. If there are no
-additional comments the PR will generally be merged the next business day.
+## Approvals
 
-All upkeep PRs can be merged by any member of the core team. That
-person is responsible for the merge and backing out the merge if needed.
+- An approval is a GitHub "Approve" review from a core working group member,
+  or from a member of a working group on a pull request within that group's
+  purview.
+- "Request changes" blocks merging until the reviewer who requested changes
+  approves or dismisses their review, or the core working group decides to
+  override it. Use "Comment" for feedback that should not block merging.
+- New commits or a rebase dismiss earlier approvals, and the pull request
+  needs to be approved again. To re-approve quickly after a rebase, compare
+  the approved and rebased commits with `git range-diff`.
+- An approval from someone who wrote more than minor parts of the pull
+  request does not count toward the required approvals.
 
-## Continuous Integration
+## Last-Call
 
-With exceptions for drafts or works-in-progress, generally it is expected that
-a pull request pass the full continuous integration (CI) suite before core team
-members will perform an in-depth review. Authors should run `make prepush`
-locally before submitting a pull request. See [Tock Continuous Integration](CI.md)
-for how CI is organized and how to reproduce CI failures locally.
+The `last-call` label means: "this pull request will be merged at a stated
+time unless someone objects." The period starts when the label is applied,
+and whoever applies it should comment with the time it ends.
 
+- `major` pull requests need a last-call of at least one business day after
+  the required approvals.
+- `consensus` pull requests need a last-call of at least one week that
+  includes a core working group call, unless every core working group member
+  has approved.
+
+An objection during last-call ends it. A new last-call starts once the
+objection is resolved.
+
+## Merging
+
+A pull request can be merged when it meets the requirements of its level and
+obligations, has no outstanding "Request changes" review, and passes CI. Any
+approver may then merge it, using the merge queue. The shepherd makes sure
+someone does.
+
+## Shepherds
+
+Every open pull request has a shepherd. The shepherd is responsible for the
+pull request reaching a decision, not for reviewing it, although they may also
+review it.
+
+- A core working group member shepherds their own pull requests.
+- Other pull requests are assigned a shepherd, currently at random by Tockbot
+  from a pool of members who have opted in. Members of a working group may
+  shepherd pull requests within their group's purview.
+- Shepherds may hand off a pull request by asking another person to take it
+  and reassigning it once they agree. A shepherd who will be away longer than
+  the first-response clock should hand off their pull requests.
+
+The shepherd:
+
+1. responds within the first-response clock, even if only to say what happens
+   next;
+2. sets the level and obligations when they differ from the default;
+3. finds the required reviewers, including working groups whose purview the
+   change touches and any needed expertise;
+4. keeps the pull request moving when a clock runs out: asking specific
+   reviewers, reviewing it themselves, or marking it `paused` or `blocked`;
+5. starts last-call when needed;
+6. makes sure the pull request is merged once it meets the requirements, or
+   closes it.
+
+## Pull Request States
+
+- `waiting-on-author`: the next step belongs to the author.
+- `blocked`: the pull request cannot be merged until something else happens,
+  such as another pull request, an upstream change, or a release. The
+  shepherd notes what it is blocked on.
+- `paused`: progress has stopped for a known reason and is expected to resume,
+  for example because a needed reviewer or the author is away. The shepherd
+  notes the reason and when work is expected to resume.
+
+### Clocks
+
+These periods are starting points and will be adjusted as the core working
+group gains experience with them.
+
+| Situation | Period | Then |
+|---|---|---|
+| No response to a new pull request | 1 week | The shepherd responds. |
+| Waiting on reviewers | 2 weeks | The shepherd asks specific reviewers, reviews it, or marks it `paused`. |
+| `waiting-on-author` | 4 weeks | The shepherd reminds the author that it will be closed. |
+| `waiting-on-author` | 6 weeks | The shepherd closes it. |
+| `paused` or `blocked` | Clock stops | The shepherd checks on it monthly. |
+
+Pull requests past a clock are reviewed briefly on the core working group call
+once a month.
+
+## Closing Pull Requests
+
+- The shepherd may close a pull request that has passed the
+  `waiting-on-author` clock.
+- Rejecting a pull request on its merits needs the agreement of a second core
+  working group member and a written explanation.
+- The shepherd may close a pull request without a second opinion when it:
+  - does not follow the [AI policy](../.github/CONTRIBUTING.md#ai-policy);
+  - comes from an author who cannot explain or defend the change when asked;
+  - ignores a required part of this process, such as combining many unrelated
+    changes or leaving the pull request template empty for a non-trivial
+    change; or
+  - is made in bad faith or violates the code of conduct.
+
+  The closing comment says which of these applies and what would fix it.
+
+A closed pull request can be reopened once the reason for closing it is
+addressed.
+
+## Labels
+
+- Review levels: `trivial`, `minor`, `moderate`, `major`, `consensus`.
+- Obligations: `unsafe:local`, `unsafe:contract`.
+- States: `waiting-on-author`, `blocked`, `paused`, `last-call`.
+- Areas and working groups: applied automatically from `.github/labeler.yml`.
+
+Labels that are no longer used will be removed, and duplicate area labels will
+be merged.
 
 ## Comments and Review Criteria
 
-Most pull requests will receive comments and reviews via Github from core team
+Most pull requests will receive comments and reviews via GitHub from core team
 members and other interested parties. Likely, only trivial pull requests (e.g.
 spelling/formatting fixes, test fixes, or documentation/comment updates) will be
 merged without discussion.
 
 The types and detail of the comments will vary based on the type of change and
-the location within the repository of the changes. Changes marked "significant"
-will receive a more thorough review. Similarly, changes to code that is used
+the location within the repository of the changes. Changes at the `major` or
+`consensus` level will receive a more thorough review. Similarly, changes to code that is used
 widely (e.g. changes within the core `kernel` crate) will be more scrutinized.
 
 To help pull request reviewers and pull request submitters alike, we document
@@ -342,76 +438,17 @@ Changes to libraries may affect other (i.e. non-Tock) projects. Certain changes
 may require discussions on how to include them without breaking downstream
 users.
 
-## Reviews
-
-To be merged, a pull request requires two Accept and no Discuss votes. The
-review period begins when a review is requested from the Github team
-`core-team`. If a member does not respond within a week, their vote is
-considered No Comment. If a core team member stops responding to many
-significant pull requests they may be removed from the core team.
-
-Core team members enter their votes through GitHub's comment system. An
-"Approve" is considered an Accept vote, a "Comment" is considered a "No
-Comment" vote and a "Request Changes" is considered a "Discuss". If, after
-discussion, non-trivial changes are necessary for the pull request, the review
-window is re-started after the changes are made.
-
 ## Other Tock Repositories
 
-This document covers the procedure of the core Tock repository
-([tock/tock](https://github.com/tock/tock)). However, there are several other
-repositories that are part of the greater Tock project.
+This document covers the main Tock repository
+([tock/tock](https://github.com/tock/tock)). Other repositories under
+[tock/](https://github.com/tock) are maintained by the core working group
+unless noted below. Their maintainers decide how pull requests are reviewed,
+and the core working group may make final decisions when needed.
 
-### Userland Repositories
-
-Tock has two userland environments that are heavily developed and supported:
-
- - [tock/libtock-c](https://github.com/tock/libtock-c) The C/C++ runtime was
-   the first runtime developed. It is fairly stable at this point and sees
-   primarily maintenance support as needed. Its development process follows
-   the main tock repository, with the same core team.
- - [tock/libtock-rs](https://github.com/tock/libtock-rs) The Rust runtime is an
-   active work-in-progress. While basic application scenarios work, there are
-   still major architectural changes coming as it converges. Thus, the Rust
-   runtime follows a slightly less formal model to allow it to move faster.
-   Primary owners of the Rust runtime are:
-    - @alevy
-    - @Woyten
-    - @torfmaster
-    - @jrvanwhy
-
-   However the Tock core working group reserves the right to make final
-   authoritative decisions if need merits.
-
-### Tertiary Repositories
-
-Tock has several additional smaller support repositories. These generally do
-not have any formal contribution guidelines beyond pull requests and approval
-from the primary maintainer(s). Any member of the core working group can merge
-PRs in these repositories, however, generally things are deferred to the owner
-of the component.
-
- - [tock/book](https://github.com/tock/book) Getting start guide and tutorials
-   for Tock.
-   Primarily maintained by @alevy and @bradjc (Dec 2019).
- - [tock/elf2tab](https://github.com/tock/elf2tab) Tool to convert apps from
-   `.elf` to Tock Application Bundles aka `.tab`s.
-   Primarily maintained by @bradjc (Dec 2019).
- - [tock/tockloader](https://github.com/tock/tockloader) Tool for loading Tock
-   kernel and applications onto hardware boards.
-   Primarily maintained by @bradjc (Dec 2019).
- - [tock/tock-archive](https://github.com/tock/tock-archive) Components of Tock
-   (often hardware platforms) no longer under active development.
-   Maintained by the core working group (Dec 2019).
- - [tock/tock-bootloader](https://github.com/tock/tock-bootloader) Utility for
-   flashing apps via USB; works with tockloader.
-   Primarily maintained by @bradjc (Dec 2019).
- - [tock/tock-www](https://github.com/tock/tock-www) The tockos.org website.
-   Primarily maintained by @alevy and @ppannuto (Dec 2019).
-
-Other repositories under [tock/](https://github.com/tock) are either
-experimental or archived.
-
-
-
-[rust-valid-ptr]: https://doc.rust-lang.org/std/ptr/index.html
+- [tock/libtock-c](https://github.com/tock/libtock-c): the C/C++ userspace
+  runtime, maintained by the core working group.
+- [tock/libtock-rs](https://github.com/tock/libtock-rs): the Rust userspace
+  runtime, primarily maintained by @jrvanwhy.
+- [tock/tockloader](https://github.com/tock/tockloader): the tool for loading
+  the kernel and applications onto boards, primarily maintained by @bradjc.
