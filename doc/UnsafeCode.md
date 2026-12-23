@@ -7,12 +7,79 @@ This document describes the requirements for `unsafe` code in Tock.
 
 <!-- toc -->
 
+- [Safety Contracts](#safety-contracts)
 - [Safety Comments](#safety-comments)
   * [Declaration of `unsafe` Functions, Associated Functions, and Methods](#declaration-of-unsafe-functions-associated-functions-and-methods)
+  * [Declaration of `unsafe` Traits](#declaration-of-unsafe-traits)
+  * [Implementation of `unsafe` Traits](#implementation-of-unsafe-traits)
   * [Implementation of `unsafe` Trait Methods](#implementation-of-unsafe-trait-methods)
   * [`unsafe` Code Blocks](#unsafe-code-blocks)
 
 <!-- tocstop -->
+
+## Safety Contracts
+
+Safety comments are more than explanations for human readers: together, they
+form the argument that Tock is sound. The goal is that composing every Safety
+contract in the codebase, together with the guarantees the compiler already
+checks for safe Rust, is enough to argue (informally) that a program built from
+these pieces has no undefined behavior, assuming each piece upholds the
+obligations stated where it uses `unsafe`.
+
+Obligations arise only where code uses `unsafe`: an `unsafe` block, an
+`unsafe fn` declaration, an `unsafe trait` declaration, or an `unsafe impl`.
+These are exactly the places that require Safety comments.
+
+An obligation is _discharged_ by the Safety comment that argues why it holds at
+that point, either from facts the code can establish directly or by citing a
+guarantee of another contract. Code may instead pass an obligation on to its
+own caller, by declaring an `unsafe fn` with the same requirement. This does
+not discharge the obligation: a soundness argument is complete only once every
+obligation is eventually discharged.
+
+Two rules follow from this:
+
+1. **Every property relied on for soundness MUST come from a contract or from
+   specific code.** If the soundness argument for `unsafe` code depends on a
+   property, that property must either be stated as a guarantee of something
+   the code uses (e.g., a numbered guarantee of an `unsafe` trait), be stated
+   as a requirement on the code's own caller, or follow from the behavior of
+   specific safe code the argument relies on (see below). A property that
+   implementations of a trait happen to have, but that the trait's contract
+   does not require, cannot be relied on.
+
+2. **Every obligation MUST be dischargeable where it is placed.** An obligation
+   is only meaningful if the code responsible for it (the caller of an
+   `unsafe fn`, the author of an `unsafe impl`, or the author of an `unsafe`
+   block) can actually establish it, using only the guarantees available to
+   it. In particular, safe code cannot carry obligations, so a safe function
+   cannot make its callers responsible for soundness.
+
+The argument in a Safety comment may rely on the behavior of specific safe
+code: computations in the same function, invariants maintained by the same
+module, or particular functions elsewhere, such as `<[T]>::len`. Such code
+carries no obligations of its own, but it becomes part of the soundness
+argument, and changing it can make the `unsafe` code unsound.
+
+The argument MUST NOT rely on the behavior of safe code chosen by someone else:
+callers of a safe function, implementations of a trait supplied through a
+generic parameter or trait object, or callbacks. If soundness requires such
+code to behave correctly, the requirement must be expressed through an
+`unsafe fn` or an `unsafe trait` (for example, `core::iter::TrustedLen` rather
+than `ExactSizeIterator`).
+
+The second rule is a design constraint on `unsafe` traits and functions: the
+guarantees they provide must be sufficient for their intended users to
+discharge their own obligations. When designing one, write out the Safety
+comment of a representative user's `unsafe` block. Every claim in that comment
+should be justified either by a guarantee of a contract the user relies on or
+by the behavior of specific safe code the user relies on.
+
+For example, a driver that starts a DMA transfer with a volatile MMIO write must
+argue that its prior writes to the buffer are not reordered past that MMIO
+write. A volatile write orders only other volatile accesses, so the driver
+cannot establish this on its own. The guarantee must therefore come from the
+contract of something else the driver uses, such as a DMA fence.
 
 ## Safety Comments
 
@@ -79,6 +146,68 @@ Here is an example of a Safety comment for a method declaration:
         return_value: SyscallReturn,
     ) -> Result<(), ()>;
 
+### Declaration of `unsafe` Traits
+
+On a trait declaration, the `unsafe` keyword indicates that there are
+invariants that **implementations** of the trait are obligated to uphold, and
+that other code (usually `unsafe` code) relies on for soundness.
+
+- The Safety comment for a trait MUST express all of the invariants an
+  implementation is required to uphold.
+- These invariants SHOULD be a numbered list, each item with a short bold name,
+  so that implementations and users can refer to them precisely (e.g.,
+  "guarantee 1 (**Release**)"). Text in the Safety section outside of this
+  list is explanatory and does not impose requirements.
+- A guarantee may depend on conditions that the trait's users must establish.
+  Such conditions MUST be stated as part of the guarantee ("If ..., then ..."),
+  rather than as separate requirements, because they are not obligations on
+  the implementation. Users that rely on the guarantee for soundness are
+  responsible for establishing its conditions in their own `unsafe` code, as
+  calling a safe trait method cannot itself carry obligations.
+- Methods of the trait that are safe to call SHOULD NOT have a `# Safety`
+  section. If a method's documentation describes what implementations must do,
+  it should do so in an `# Implementation Requirements` section that refers to
+  the trait's numbered guarantees rather than restating them.
+
+`unsafe trait`s must use the following template for a Safety comment:
+
+    /// High-level summary of trait behavior.
+    ///
+    /// [optional]: Additional non-safety documentation, including how users
+    /// are expected to use the trait.
+    ///
+    /// # Safety
+    ///
+    /// [optional]: Why the trait is `unsafe`, i.e., what code relies on it for
+    /// soundness.
+    ///
+    /// Implementations must guarantee the following:
+    ///
+    /// 1. **Name:** An unconditional guarantee.
+    ///
+    /// 2. **Name:** If <condition established by the user>, then <guarantee>.
+    pub unsafe trait Example {
+        /// High-level summary of method behavior.
+        ///
+        /// # Implementation Requirements
+        ///
+        /// Implementations must uphold guarantee 1 (**Name**) of the trait's
+        /// `# Safety` section. [optional]: What this means in practice.
+        fn method(&self);
+    }
+
+### Implementation of `unsafe` Traits
+
+Each `unsafe impl` MUST be preceded by a `// SAFETY:` comment explaining how the
+implementation upholds each of the trait's guarantees, referring to them by
+number and name:
+
+    // SAFETY:
+    // - Guarantee 1 (**Name**): How this implementation upholds it.
+    // - Guarantee 2 (**Name**): How this implementation upholds it.
+    unsafe impl Example for MyType {
+        // ...
+    }
 
 ### Implementation of `unsafe` Trait Methods
 
