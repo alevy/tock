@@ -489,15 +489,12 @@ impl Kernel {
                 break process::StoppedExecutingReason::TimesliceExpired;
             }
 
-            // Without exception handlers that service interrupts, ones that are
-            // pending count too.
-            let interrupted = self.interrupted.get() || chip.has_pending_interrupts();
             // Deferred calls go before processes. Otherwise, check if the
             // scheduler wishes to continue running this process.
             if DeferredCall::has_tasks()
                 || !resources
                     .scheduler()
-                    .continue_process(process.processid(), interrupted)
+                    .continue_process(process.processid(), self.interrupted.get())
             {
                 break process::StoppedExecutingReason::KernelPreemption;
             }
@@ -1481,18 +1478,15 @@ impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> KernelEntry
             }
             self.resources.watchdog().tickle();
 
-            // Ask the scheduler if we should do tasks inside of the kernel. A
-            // scheduler may want to prioritize processes instead, or there may be
-            // no kernel work to do. Only do one, so that interrupts are serviced
-            // in between.
-            let scheduler = self.resources.scheduler();
-            if scheduler.do_kernel_work_now(self.chip) {
+            // Deferred calls go before processes. Only execute one, so that
+            // interrupts are serviced in between.
+            if DeferredCall::has_tasks() {
                 DeferredCall::service_next_pending();
                 return Next::Again;
             }
 
             // No kernel work ready, so ask scheduler for a process.
-            match scheduler.next() {
+            match self.resources.scheduler().next() {
                 SchedulingDecision::RunProcess((processid, timeslice_us)) => {
                     if let Some(process) = self.kernel.get_process(processid) {
                         self.kernel

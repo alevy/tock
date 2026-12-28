@@ -51,24 +51,6 @@ pub trait Chip {
     /// for the kernel's main function to address any safety requirements.
     fn init();
 
-    /// The kernel calls this function to tell the chip to check for all pending
-    /// interrupts and to correctly dispatch them to the peripheral drivers for
-    /// the chip.
-    ///
-    /// This function should loop internally until all interrupts have been
-    /// handled. It is ok, however, if an interrupt occurs after the last check
-    /// but before this function returns. The kernel will handle this edge case.
-    ///
-    /// Chips which execute the kernel from exception handlers don't need this.
-    fn service_pending_interrupts(&self) {}
-
-    /// Ask the chip to check if there are any pending interrupts.
-    ///
-    /// Chips which execute the kernel from exception handlers don't need this.
-    fn has_pending_interrupts(&self) -> bool {
-        false
-    }
-
     /// Service a single interrupt.
     ///
     /// The kernel calls this from [`KernelEntry::interrupt()`].

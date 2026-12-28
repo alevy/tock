@@ -16,7 +16,7 @@
 //! that was executing.
 
 use kernel::collections::list::{List, ListLink, ListNode};
-use kernel::platform::chip::Chip;
+use kernel::process::ProcessId;
 use kernel::process::ProcessSlot;
 use kernel::process::StoppedExecutingReason;
 use kernel::scheduler::{Scheduler, SchedulingDecision};
@@ -55,7 +55,7 @@ impl<'a> CooperativeSched<'a> {
     }
 }
 
-impl<C: Chip> Scheduler<C> for CooperativeSched<'_> {
+impl Scheduler for CooperativeSched<'_> {
     fn next(&self) -> SchedulingDecision {
         let mut first_head = None;
 
@@ -89,6 +89,11 @@ impl<C: Chip> Scheduler<C> for CooperativeSched<'_> {
         // If the length of `self.processes` is 0, the while loop never executes. In this case,
         // return `SchedulingDecision::TrySleep` as there is no process that can be scheduled.
         SchedulingDecision::TrySleep
+    }
+
+    fn continue_process(&self, _: ProcessId, _interrupted: bool) -> bool {
+        // After an interrupt, `next()` would choose the same process again.
+        true
     }
 
     fn result(&self, result: StoppedExecutingReason, _: Option<u32>) {
