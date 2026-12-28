@@ -7,213 +7,79 @@
 //! Implementation of the architecture-specific portions of the kernel-userland
 //! system call interface.
 
-use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::marker::PhantomData;
-use core::mem::{self, size_of};
+use core::mem::{self, offset_of, size_of};
 use core::ops::Range;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use kernel::errorcode::ErrorCode;
 
 use crate::CortexMVariant;
 
-/// This is used in the syscall handler. When set to 1 this means the
-/// svc_handler was called. Marked `pub` because it is used in the cortex-m*
-/// specific handler.
-///
-/// Because this is a global `static mut` variable, we can only access it from
-/// inline assembly.
-#[used]
-pub static mut SYSCALL_FIRED: UnsafeCell<usize> = UnsafeCell::new(0);
-
-/// Indicator of `svc` switch direction: kernel → user vs. user → kernel.
-///
-/// This is used in trap handlers to reliably determine whether a given trap
-/// handler runs with userspace or kernel context. When `SWITCH_TO_APP` is
-/// non-zero, we're handling an `svc` issued from `switch_to_user`, to switch
-/// *to* an app. Otherwise, we're handling an `svc` from an app, and must switch
-/// *to* the kernel.
-///
-/// [Issue 3109][issue-3109] and [PR 5189][pr-5189] show that tail-chaining of
-/// exception handlers can cause a switch from an application to the kernel to
-/// instead switch back to an application, without its SVC request ever handled.
-/// This is because we were relying on the `lr` register to determine whether
-/// we're switching from app to kernel, or kernel to app, and then setting `lr`
-/// to account for that direction respectively. In a tail-chain scenario, an
-/// interrupt can fire *in between* the `svc` call from userspace and the actual
-/// exception handler, which makes this oracle unreliable, and would cause this
-/// routine to directly switch back to the app without handling the system call.
-///
-/// [issue-3109]: https://github.com/tock/tock/issues/3109
-/// [pr-5189]: https://github.com/tock/tock/pull/5189
-#[used]
-pub static mut SVC_SWITCH_TO_APP: UnsafeCell<usize> = UnsafeCell::new(0);
-
-/// This is called in the hard fault handler. When set to 1 this means the hard
-/// fault handler was called. Marked `pub` because it is used in the cortex-m*
-/// specific handler.
+/// Whether a process faulted, and the kernel didn't handle that yet.
 ///
 /// n.b. If the kernel hard faults, it immediately panic's. This flag is only
 /// for handling application hard faults.
-///
-/// Because this is a global `static mut` variable, we can only access it from
-/// inline assembly.
-#[used]
-pub static mut APP_HARD_FAULT: UnsafeCell<usize> = UnsafeCell::new(0);
+static APP_HARD_FAULT: AtomicBool = AtomicBool::new(false);
 
-/// This is used in the hardfault handler.
+/// `CCR`, `CFSR`, `HFSR`, `MMFAR` and `BFAR`, from when a process last faulted.
 ///
-/// When an app faults, the hardfault handler stores the value of the
-/// SCB registers in this static array. This makes them available to
-/// be displayed in a diagnostic fault message.
-///
-/// Because this is a global `static mut` variable, we can only access it from
-/// inline assembly.
-#[used]
-pub static mut SCB_REGISTERS: UnsafeCell<[u32; 5]> = UnsafeCell::new([0; 5]);
+/// This makes them available to be displayed in a diagnostic fault message.
+static SCB_REGISTERS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
-/// Get the `APP_HARD_FAULT` flag.
+/// Record that a process triggered the hard fault handler.
 ///
-/// This indicates that the app triggered the hard fault handler.
-///
-/// We need to do this in assembly because we cannot have Rust access
-/// the global variable.
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-pub fn get_global_app_hard_fault() -> usize {
-    let app_fault: usize;
-
-    // # Safety
-    //
-    // This is safe as long as the static memory is defined, of the correct
-    // size, and aligned correctly. We ensure these conditions are met by
-    // creating the variable as an Rust type in an `UnsafeCell`.
-    unsafe {
-        core::arch::asm!(
-            "
-    ldr  r0, ={app_hard_fault}        // r0 = &APP_HARD_FAULT
-    movs r1, #0                       // r1 = 0
-    ldr  r2, [r0]                     // r2 = *APP_HARD_FAULT
-    str  r1, [r0]                     // *APP_HARD_FAULT = 0
-            ",
-            app_hard_fault = sym APP_HARD_FAULT,
-            out("r0") _,
-            out("r1") _,
-            out("r2") app_fault,
-            // clobbers flags
-        );
-    }
-    app_fault
+/// This sets `APP_HARD_FAULT`, and moves the fault status to `SCB_REGISTERS`.
+pub(crate) fn record_app_hard_fault() {
+    crate::scb::take_fault_status(&SCB_REGISTERS);
+    APP_HARD_FAULT.store(true, Ordering::Relaxed);
 }
 
-/// Get the `SYSCALL_FIRED` flag.
-///
-/// This indicates that the app called a syscall.
-///
-/// We need to do this in assembly because we cannot have Rust access
-/// the global variable.
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-pub fn get_global_syscall_fired() -> usize {
-    let syscall_fired: usize;
-
-    // # Safety
-    //
-    // This is safe as long as the static memory is defined, of the correct
-    // size, and aligned correctly. We ensure these conditions are met by
-    // creating the variable as an Rust type in an `UnsafeCell`.
-    unsafe {
-        core::arch::asm!(
-            "
-    ldr  r0, ={syscall_fired}         // r0 = &SYSCALL_FIRED
-    movs r1, #0                       // r1 = 0
-    ldr  r2, [r0]                     // r2 = *SYSCALL_FIRED
-    str  r1, [r0]                     // *SYSCALL_FIRED = 0
-            ",
-            syscall_fired = sym SYSCALL_FIRED,
-            out("r0") _,
-            out("r1") _,
-            out("r2") syscall_fired,
-            // clobbers flags
-        )
-    }
-    syscall_fired
+/// Whether a process faulted. This clears the `APP_HARD_FAULT` flag.
+fn take_app_hard_fault() -> bool {
+    // ARMv6-M has no atomic swap. This doesn't need one: only the hard fault
+    // handler sets this, and no process executes now.
+    let fault = APP_HARD_FAULT.load(Ordering::Relaxed);
+    APP_HARD_FAULT.store(false, Ordering::Relaxed);
+    fault
 }
 
-/// Get the stored System Control Block register values.
-///
-/// These are recorded during the fault, and then stored in the global
-/// `SCB_REGISTERS` array for use later during debugging.
-///
-/// We need to do this in assembly because we cannot have Rust access
-/// the global variable.
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-pub fn get_global_scb_registers() -> (u32, u32, u32, u32, u32) {
-    let _ccr: u32;
-    let cfsr: u32;
-    let hfsr: u32;
-    let mmfar: u32;
-    let bfar: u32;
-
-    // Retrieve the stored SCB register values using assembly.
-    //
-    // Using the normal `ldr  r0, =SCB_REGISTERS` gives
-    // "error: out of range pc-relative fixup value". So, instead, we pass in a
-    // pointer based on the symbol.
-    //
-    // # Safety
-    //
-    // This is safe as long as the static memory is defined, of the correct
-    // size, and aligned correctly. We ensure these conditions are met by
-    // creating the variable as an Rust type in an `UnsafeCell`.
-    unsafe {
-        core::arch::asm!(
-            "
-    // Load all values of the SCB_REGISTERS array. Avoid ldm because
-    // it is not compatible with armv6.
-    ldr r1, [{addr}, #0]              // r1 = _ccr = SCB_REGISTERS[0]
-    ldr r2, [{addr}, #4]              // r2 = cfsr = SCB_REGISTERS[1]
-    ldr r3, [{addr}, #8]              // r3 = hfsr = SCB_REGISTERS[2]
-    ldr r4, [{addr}, #12]             // r4 = mmfar = SCB_REGISTERS[3]
-    ldr r5, [{addr}, #16]             // r5 = bfar = SCB_REGISTERS[4]
-            ",
-            addr = in(reg) core::ptr::addr_of!(SCB_REGISTERS),
-            out("r1") _ccr,
-            out("r2") cfsr,
-            out("r3") hfsr,
-            out("r4") mmfar,
-            out("r5") bfar,
-        );
-    }
-
-    (_ccr, cfsr, hfsr, mmfar, bfar)
-}
-
-/// Dummy
-#[cfg(not(all(target_arch = "arm", target_os = "none")))]
-pub fn get_global_app_hard_fault() -> usize {
-    0
-}
-
-/// Dummy
-#[cfg(not(all(target_arch = "arm", target_os = "none")))]
-pub fn get_global_syscall_fired() -> usize {
-    0
-}
-
-/// Dummy
-#[cfg(not(all(target_arch = "arm", target_os = "none")))]
-pub fn get_global_scb_registers() -> (u32, u32, u32, u32, u32) {
-    (0, 0, 0, 0, 0)
+/// Get `CCR`, `CFSR`, `HFSR`, `MMFAR` and `BFAR` from when a process last faulted.
+pub(crate) fn app_fault_status() -> [u32; 5] {
+    let [ccr, cfsr, hfsr, mmfar, bfar] = &SCB_REGISTERS;
+    [
+        ccr.load(Ordering::Relaxed),
+        cfsr.load(Ordering::Relaxed),
+        hfsr.load(Ordering::Relaxed),
+        mmfar.load(Ordering::Relaxed),
+        bfar.load(Ordering::Relaxed),
+    ]
 }
 
 /// This holds all of the state that the kernel must keep for the process when
 /// the process is not executing.
 #[derive(Default)]
+#[repr(C)]
 pub struct CortexMStoredState {
     regs: [usize; 8],
     yield_pc: usize,
     psr: usize,
     psp: usize,
 }
+
+impl CortexMStoredState {
+    /// Offset of the saved `r4`-`r11`, for use in assembly.
+    pub const REGS_OFFSET: usize = offset_of!(CortexMStoredState, regs);
+    /// Offset of the saved process stack pointer, for use in assembly.
+    pub const PSP_OFFSET: usize = offset_of!(CortexMStoredState, psp);
+}
+
+/// The state of the live process, or null if there is none.
+///
+/// While this is set, the registers belong to that process. The handler of the
+/// next exception saves them to where this points, and clears it.
+pub static LIVE_PROCESS: AtomicPtr<CortexMStoredState> = AtomicPtr::new(ptr::null_mut());
 
 // Space for 8 u32s: r0-r3, r12, lr, pc, and xPSR
 const SVC_FRAME_SIZE: usize = 32;
@@ -287,6 +153,101 @@ pub struct SysCall<A: CortexMVariant>(PhantomData<A>);
 impl<A: CortexMVariant> SysCall<A> {
     pub const fn new() -> SysCall<A> {
         SysCall(PhantomData)
+    }
+
+    /// Determine why a process stopped, once its registers are saved in `state`.
+    ///
+    /// # Safety
+    ///
+    /// The memory between `accessible_memory_start` and `app_brk` must be that
+    /// of the process.
+    unsafe fn switch_reason(
+        accessible_memory_start: *const u8,
+        app_brk: *const u8,
+        state: &mut CortexMStoredState,
+        app_fault: bool,
+    ) -> (kernel::syscall::ContextSwitchReason, Option<*const u8>) {
+        let new_stack_pointer = state.psp as *const usize;
+
+        // We need to validate that the stack pointer and the SVC frame are
+        // within process accessible memory. Alignment is guaranteed by
+        // hardware.
+        let invalid_stack_pointer = state.psp < accessible_memory_start as usize
+            || state.psp.saturating_add(SVC_FRAME_SIZE) > app_brk as usize;
+
+        // Determine why this returned and the process switched back to the
+        // kernel.
+
+        // Now decide the reason based on which flags were set.
+        let switch_reason = if app_fault || invalid_stack_pointer {
+            // APP_HARD_FAULT takes priority. This means we hit the hardfault
+            // handler and this process faulted.
+            kernel::syscall::ContextSwitchReason::Fault
+        } else {
+            // SAFETY: We verified that there is room on the stack for the
+            // service frame so we can safely create pointers to that memory on
+            // the process stack. The pointers are to valid memory in the
+            // process stack.
+            let (r0, r1, r2, r3) = unsafe {
+                // Save these fields after a syscall. If this is a synchronous
+                // syscall (i.e. we return a value to the app immediately) then this
+                // will have no effect. If we are doing something like `yield()`,
+                // however, then we need to have this state.
+                state.yield_pc = ptr::read(new_stack_pointer.add(6));
+                state.psr = ptr::read(new_stack_pointer.add(7));
+
+                // Get the syscall arguments and return them along with the syscall.
+                // It's possible the app did something invalid, in which case we put
+                // the app in the fault state.
+                let r0 = ptr::read(new_stack_pointer.add(0));
+                let r1 = ptr::read(new_stack_pointer.add(1));
+                let r2 = ptr::read(new_stack_pointer.add(2));
+                let r3 = ptr::read(new_stack_pointer.add(3));
+
+                (r0, r1, r2, r3)
+            };
+
+            // Get the actual SVC number.
+            // Use the PC from the stack as a *const u16 (i.e. we're treating instructions as
+            // u16).
+            let pcptr: *const u16 = state.yield_pc as *const u16;
+
+            // SAFETY: ARM architecture specifications dictate that the PC we
+            // see is one past the instruction that caused the SVC entry, so
+            // decrementing the PC as a pointer and reading that memory will be
+            // valid per the architecture rules.
+            let svc_instr = unsafe {
+                // The svc instruction is the last instruction before the PC, and
+                // should be 16 bits. Get a pointer to the instruction before the PC
+                // value.
+                let pcprev_ptr = pcptr.sub(1);
+                // Read the instruction by with the PC-minus-one pointer.
+                ptr::read(pcprev_ptr)
+            };
+
+            // The SVC num is the lower 8 bits of the instruction.
+            let svc_num = (svc_instr & 0xff) as u8;
+
+            // Use the helper function to convert these raw values into a Tock
+            // `Syscall` type.
+            let syscall = kernel::utilities::arch_helpers::syscall_from_register_arguments_trd104(
+                svc_num,
+                r0,
+                r1.into(),
+                r2.into(),
+                r3.into(),
+            );
+
+            match syscall {
+                Some(s) => kernel::syscall::ContextSwitchReason::SyscallFired { syscall: s },
+                None => kernel::syscall::ContextSwitchReason::Fault,
+            }
+        };
+
+        // Cast new_stack_pointer from a *const usize to a *const u8 to match
+        // UserspaceKernelBoundary::process_stopped' return type.
+        let new_stack_pointer: *const u8 = new_stack_pointer.cast();
+        (switch_reason, Some(new_stack_pointer))
     }
 }
 
@@ -440,109 +401,20 @@ impl<A: CortexMVariant> kernel::syscall::UserspaceKernelBoundary for SysCall<A> 
         Ok(())
     }
 
-    unsafe fn switch_to_process(
+    unsafe fn resume_process(&self, state: &mut CortexMStoredState) {
+        LIVE_PROCESS.store(state, Ordering::Relaxed);
+    }
+
+    unsafe fn process_stopped(
         &self,
         accessible_memory_start: *const u8,
         app_brk: *const u8,
         state: &mut CortexMStoredState,
     ) -> (kernel::syscall::ContextSwitchReason, Option<*const u8>) {
-        let new_stack_pointer =
-            unsafe { A::switch_to_user(state.psp as *const usize, &mut state.regs) };
+        let app_fault = take_app_hard_fault();
 
-        // We need to keep track of the current stack pointer.
-        state.psp = new_stack_pointer as usize;
-
-        // We need to validate that the stack pointer and the SVC frame are
-        // within process accessible memory. Alignment is guaranteed by
-        // hardware.
-        let invalid_stack_pointer = state.psp < accessible_memory_start as usize
-            || state.psp.saturating_add(SVC_FRAME_SIZE) > app_brk as usize;
-
-        // Determine why this returned and the process switched back to the
-        // kernel.
-
-        // Check to see if the fault handler was called while the process was
-        // running.
-        let app_fault = get_global_app_hard_fault();
-
-        // Check to see if the svc_handler was called and the process called a
-        // syscall.
-        let syscall_fired = get_global_syscall_fired();
-
-        // Now decide the reason based on which flags were set.
-        let switch_reason = if app_fault == 1 || invalid_stack_pointer {
-            // APP_HARD_FAULT takes priority. This means we hit the hardfault
-            // handler and this process faulted.
-            kernel::syscall::ContextSwitchReason::Fault
-        } else if syscall_fired == 1 {
-            // SAFETY: We verified that there is room on the stack for the
-            // service frame so we can safely create pointers to that memory on
-            // the process stack. The pointers are to valid memory in the
-            // process stack.
-            let (r0, r1, r2, r3) = unsafe {
-                // Save these fields after a syscall. If this is a synchronous
-                // syscall (i.e. we return a value to the app immediately) then this
-                // will have no effect. If we are doing something like `yield()`,
-                // however, then we need to have this state.
-                state.yield_pc = ptr::read(new_stack_pointer.add(6));
-                state.psr = ptr::read(new_stack_pointer.add(7));
-
-                // Get the syscall arguments and return them along with the syscall.
-                // It's possible the app did something invalid, in which case we put
-                // the app in the fault state.
-                let r0 = ptr::read(new_stack_pointer.add(0));
-                let r1 = ptr::read(new_stack_pointer.add(1));
-                let r2 = ptr::read(new_stack_pointer.add(2));
-                let r3 = ptr::read(new_stack_pointer.add(3));
-
-                (r0, r1, r2, r3)
-            };
-
-            // Get the actual SVC number.
-            // Use the PC from the stack as a *const u16 (i.e. we're treating instructions as
-            // u16).
-            let pcptr: *const u16 = state.yield_pc as *const u16;
-
-            // SAFETY: ARM architecture specifications dictate that the PC we
-            // see is one past the instruction that caused the SVC entry, so
-            // decrementing the PC as a pointer and reading that memory will be
-            // valid per the architecture rules.
-            let svc_instr = unsafe {
-                // The svc instruction is the last instruction before the PC, and
-                // should be 16 bits. Get a pointer to the instruction before the PC
-                // value.
-                let pcprev_ptr = pcptr.sub(1);
-                // Read the instruction by with the PC-minus-one pointer.
-                ptr::read(pcprev_ptr)
-            };
-
-            // The SVC num is the lower 8 bits of the instruction.
-            let svc_num = (svc_instr & 0xff) as u8;
-
-            // Use the helper function to convert these raw values into a Tock
-            // `Syscall` type.
-            let syscall = kernel::utilities::arch_helpers::syscall_from_register_arguments_trd104(
-                svc_num,
-                r0,
-                r1.into(),
-                r2.into(),
-                r3.into(),
-            );
-
-            match syscall {
-                Some(s) => kernel::syscall::ContextSwitchReason::SyscallFired { syscall: s },
-                None => kernel::syscall::ContextSwitchReason::Fault,
-            }
-        } else {
-            // If none of the above cases are true its because the process was interrupted by an
-            // ISR for a hardware event
-            kernel::syscall::ContextSwitchReason::Interrupted
-        };
-
-        // Cast new_stack_pointer from a *const usize to a *const u8 to match
-        // UserspaceKernelBoundary::switch_to_process' return type.
-        let new_stack_pointer: *const u8 = new_stack_pointer.cast();
-        (switch_reason, Some(new_stack_pointer))
+        // SAFETY: Same requirements as this function.
+        unsafe { Self::switch_reason(accessible_memory_start, app_brk, state, app_fault) }
     }
 
     unsafe fn print_context(

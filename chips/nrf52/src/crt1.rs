@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright Tock Contributors 2022.
 
-use cortexm4f::{CortexM4F, CortexMVariant, initialize_ram_jump_to_main, scb, unhandled_interrupt};
+use cortexm4f::CortexM4F;
+use cortexm4f::{CortexMVariant, initialize_ram_jump_to_main, scb, unhandled_interrupt};
 
 /*
  * Adapted from crt1.c which was relicensed by the original author from
@@ -56,7 +57,7 @@ pub static BASE_VECTORS: [unsafe extern "C" fn(); 16] = [
     // Reserved
     unhandled_interrupt,
     // PendSv
-    unhandled_interrupt,
+    CortexM4F::PENDSV_HANDLER,
     // SysTick
     CortexM4F::SYSTICK_HANDLER,
 ];

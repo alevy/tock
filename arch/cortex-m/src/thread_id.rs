@@ -10,18 +10,23 @@ use kernel::platform::chip::ThreadIdProvider;
 ///
 /// We assign thread IDs this way:
 ///
-/// - 0: Main thread
-/// - 1: Any interrupt service routine
+/// - 0: The kernel: initialization in thread mode, and the handlers of all
+///   interrupts, SVCall, PendSV and SysTick
+/// - 1: NMI and fault handlers
 pub enum CortexMThreadIdProvider {}
 
-// # Safety
+// SAFETY: Handlers with ID 0 count as a single thread, as none preempts another
+// while that executes the kernel: they either share one priority, or mask each
+// other. Interrupts are masked throughout initialization. After that, the kernel
+// only executes in thread mode while they are masked, to handle the fault of a
+// process on ARMv6-M.
 //
-// By implementing [`ThreadIdProvider`] we are guaranteeing that we correctly
-// return the thread ID. On single-core platforms the thread ID only depends on
-// whether execution is in an interrupt service routine or not, which is what
-// this implementation checks for.
+// ARMv7-M allows a board to give an interrupt a priority above the kernel. Its
+// handler has ID 0 as well, though it preempts the kernel anywhere. That is
+// part of the safety contract of `cortexv7m::direct::run_with()`: such a
+// handler must not access anything that the kernel does.
 unsafe impl ThreadIdProvider for CortexMThreadIdProvider {
     fn running_thread_id() -> usize {
-        crate::support::is_interrupt_context() as usize
+        matches!(crate::support::exception_number(), 2..=6) as usize
     }
 }

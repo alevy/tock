@@ -58,54 +58,14 @@ pub fn wfi(_cap: &dyn capabilities::CpuStateControlCapability) {
 }
 
 /// Single-core critical section operation
-#[cfg(all(target_arch = "arm", target_os = "none"))]
+///
+/// The kernel always runs with interrupts masked, see the [crate
+/// documentation](crate). Thus, this only needs to run `f`.
 pub fn with_interrupts_disabled<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
-    use core::arch::asm;
-    // Set PRIMASK to disable interrupts.
-    //
-    // # Safety
-    //
-    // - INPUTS: This does not use the existing value of any registers.
-    // - OUTPUTS: This does not write any registers.
-    // - Options set:
-    //   - nomem: We do not read or write memory.
-    //   - nostack: This does not use the stack.
-    //   - preserves_flags: This does not change flags.
-    // - Options not set:
-    //   - pure: not required
-    //   - readonly: implied by nomem
-    //   - noreturn: we do fall-through
-    //   - att_syntax: not on arm
-    //   - raw: not required
-    unsafe {
-        asm!("cpsid i", options(nomem, nostack, preserves_flags));
-    }
-
-    let res = f();
-
-    // Unset PRIMASK to re-enable interrupts.
-    //
-    // # Safety
-    //
-    // - INPUTS: This does not use the existing value of any registers.
-    // - OUTPUTS: This does not write any registers.
-    // - Options set:
-    //   - nomem: We do not read or write memory.
-    //   - nostack: This does not use the stack.
-    //   - preserves_flags: This does not change flags.
-    // - Options not set:
-    //   - pure: not required
-    //   - readonly: implied by nomem
-    //   - noreturn: we do fall-through
-    //   - att_syntax: not on arm
-    //   - raw: not required
-    unsafe {
-        asm!("cpsie i", options(nomem, nostack, preserves_flags));
-    }
-    res
+    f()
 }
 
 /// NOP instruction (mock)
@@ -118,15 +78,6 @@ pub fn nop() {
 /// WFI instruction (mock)
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 pub fn wfi(_cap: &dyn capabilities::CpuStateControlCapability) {
-    unimplemented!()
-}
-
-/// Single-core critical section operation (mock)
-#[cfg(not(all(target_arch = "arm", target_os = "none")))]
-pub fn with_interrupts_disabled<F, R>(_f: F) -> R
-where
-    F: FnOnce() -> R,
-{
     unimplemented!()
 }
 
@@ -146,6 +97,15 @@ pub fn reset(cap: &dyn capabilities::CpuStateControlCapability) -> ! {
 /// `false` if the chip is executing in thread mode.
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 pub fn is_interrupt_context() -> bool {
+    // If the exception number is 0 then we are in thread mode. Otherwise an
+    // interrupt has occurred and we are in some interrupt service routine.
+    exception_number() != 0
+}
+
+/// Get the number of the exception whose handler is executing, or 0 in thread
+/// mode.
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub fn exception_number() -> usize {
     use core::arch::asm;
     let mut interrupt_number: u32;
 
@@ -174,13 +134,71 @@ pub fn is_interrupt_context() -> bool {
         );
     }
 
-    // If IPSR[8:0] is 0 then we are in thread mode. Otherwise an interrupt has
-    // occurred and we are in some interrupt service routine.
-    (interrupt_number & 0x1FF) != 0
+    // All other bits of IPSR are reserved, and read as zero.
+    interrupt_number as usize
 }
 
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 pub fn is_interrupt_context() -> bool {
+    unimplemented!()
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+pub fn exception_number() -> usize {
+    unimplemented!()
+}
+
+/// Complete all memory accesses, and make the side effects of writes to system
+/// registers visible.
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub fn dsb_isb() {
+    // SAFETY: Barriers have no effect on registers, flags or the stack. `nomem`
+    // is not set, so that the compiler also completes all memory accesses.
+    unsafe {
+        core::arch::asm!("dsb", "isb", options(nostack, preserves_flags));
+    }
+}
+
+/// Mask all exceptions with configurable priority.
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub fn mask_interrupts() {
+    // SAFETY: This has no effect on registers, flags or the stack. `nomem` is not
+    // set, as handlers access memory.
+    unsafe {
+        core::arch::asm!("cpsid i", options(nostack, preserves_flags));
+    }
+}
+
+/// Unmask exceptions, and take any that are pending.
+///
+/// # Safety
+///
+/// The handlers of the kernel execute after this, so
+/// [`prepare()`](crate::direct::prepare) must have returned, and the priorities
+/// of all exceptions must be as [`crate::direct`] requires. The handlers are
+/// masked from reset until `Chip::run()` does this.
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub unsafe fn unmask_interrupts() {
+    // SAFETY: This has no effect on registers, flags or the stack. `nomem` is not
+    // set, as handlers access memory. The barrier ensures that pending exceptions
+    // are taken before the next instruction.
+    unsafe {
+        core::arch::asm!("cpsie i", "isb", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+pub fn dsb_isb() {
+    unimplemented!()
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+pub fn mask_interrupts() {
+    unimplemented!()
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+pub unsafe fn unmask_interrupts() {
     unimplemented!()
 }
 

@@ -146,10 +146,32 @@ pub fn enable_all() {
     }
 }
 
+/// Enable the first 64 interrupts, except those whose bit is set in `mask`.
+pub fn enable_all_except(mask: u64) {
+    NVIC.iser[0].set(!mask as u32);
+    NVIC.iser[1].set((!mask >> 32) as u32);
+}
+
 /// Disable all interrupts
 pub fn disable_all() {
     for icer in NVIC.icer.iter().take(number_of_nvic_registers()) {
         icer.set(!0)
+    }
+}
+
+/// Give all interrupts the priority `priority`, except for those in
+/// `above`, which get the highest priority.
+///
+/// Only the upper bits of `priority` are implemented. ARMv7-M guarantees at
+/// least three.
+pub fn set_priorities(priority: u8, above: &[u32]) {
+    // Each register contains the priorities of 4 interrupts.
+    for ipr in NVIC.ipr.iter().take(number_of_nvic_registers() * 8) {
+        ipr.set(u32::from_ne_bytes([priority; 4]))
+    }
+    for &interrupt in above {
+        let ipr = &NVIC.ipr[interrupt as usize / 4];
+        ipr.set(ipr.get() & !(0xff << (interrupt % 4 * 8)));
     }
 }
 

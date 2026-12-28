@@ -6,6 +6,7 @@
 //!
 //! <http://infocenter.arm.com/help/index.jsp?topic=/com.arm.doc.dui0553a/CIHFDJCA.html>
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::capabilities;
 use kernel::utilities::StaticRef;
 use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
@@ -124,7 +125,11 @@ register_bitfields![u32,
         /// RO.
         ISRPENDING      OFFSET(22)  NUMBITS(1),
 
-        /// Highest pending exception. Zero if none pending.
+        /// Highest priority pending and enabled exception. Zero if none pending.
+        /// RO.
+        VECTPENDING     OFFSET(12)  NUMBITS(9),
+
+        /// Active exception. Zero in thread mode.
         /// RO.
         VECTACTIVE      OFFSET(0)   NUMBITS(9)
     ],
@@ -337,6 +342,60 @@ pub fn reset(_cap: &dyn capabilities::CpuStateControlCapability) {
 /// relocate interrupt vector table
 pub unsafe fn set_vector_table_offset(offset: *const ()) {
     SCB.vtor.set(offset as u32);
+}
+
+/// Make all implemented bits of a priority count for preemption, which is the
+/// default. BASEPRI only compares those bits.
+///
+/// This must not be used on ARMv6-M, which has no priority grouping.
+pub fn reset_priority_grouping() {
+    SCB.aircr.modify(
+        ApplicationInterruptAndReset::VECTKEY.val(0x05FA)
+            + ApplicationInterruptAndReset::PRIGROUP.val(0),
+    );
+}
+
+/// Give SVCall the priority `svcall`, SysTick the priority `systick`, and PendSV
+/// the lowest.
+///
+/// Only the upper bits of a priority are implemented, and the others read as
+/// zero. So this works regardless of the number of priority levels.
+pub fn set_priorities(svcall: u8, systick: u8) {
+    // SHPR2[31:24] is SVCall
+    SCB.shp[1].set((svcall as u32) << 24);
+    // SHPR3[31:24] is SysTick, SHPR3[23:16] is PendSV
+    SCB.shp[2].set((systick as u32) << 24 | 0xff << 16);
+}
+
+/// Set PendSV to pending, and ensure that it is taken before any other
+/// instruction of a lower execution priority.
+pub fn set_pendsv_pending() {
+    SCB.icsr.write(InterruptControlAndState::PENDSVSET::SET);
+    crate::support::dsb_isb();
+}
+
+/// Set SVCall to pending.
+///
+/// This doesn't work on ARMv6-M, where software can't access SHCSR.
+pub fn set_svcall_pending() {
+    SCB.shcsr
+        .modify(SystemHandlerControlAndState::SVCALLPENDED::SET);
+}
+
+/// Read `CCR`, `CFSR`, `HFSR`, `MMFAR` and `BFAR`, and clear the fault status.
+pub fn take_fault_status(to: &[AtomicU32; 5]) {
+    let [ccr, cfsr, hfsr, mmfar, bfar] = to;
+    ccr.store(SCB.ccr.get(), Ordering::Relaxed);
+    // Read MMFAR and BFAR before clearing CFSR, which resets their valid bits.
+    mmfar.store(SCB.mmfar.get(), Ordering::Relaxed);
+    bfar.store(SCB.bfar.get(), Ordering::Relaxed);
+    // Write 1 to clear
+    let status = SCB.cfsr.get();
+    cfsr.store(status, Ordering::Relaxed);
+    SCB.cfsr.set(status);
+    let status = SCB.hfsr.get();
+    hfsr.store(status, Ordering::Relaxed);
+    SCB.hfsr.set(status);
 }
 
 /// Disable the FPU
