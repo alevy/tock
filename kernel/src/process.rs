@@ -841,6 +841,22 @@ pub trait Process {
     /// being switched to.
     unsafe fn switch_to(&self) -> Option<syscall::ContextSwitchReason>;
 
+    /// Arrange for this process to execute once the current exception handler
+    /// returns.
+    ///
+    /// This will return `Err(())` if the process is inactive and cannot be
+    /// switched to.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the MPU is properly configured for the process
+    /// being switched to.
+    unsafe fn resume_from_handler(&self) -> Result<(), ()>;
+
+    /// Determine why this process stopped, after it was resumed with
+    /// [`Process::resume_from_handler()`].
+    fn stopped_in_handler(&self) -> Option<syscall::ContextSwitchReason>;
+
     /// Return process state information related to the location in memory of
     /// various process data structures.
     fn get_addresses(&self) -> ProcessAddresses;

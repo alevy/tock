@@ -19,7 +19,7 @@ use crate::errorcode::ErrorCode;
 use crate::grant::{AllowRoSize, AllowRwSize, Grant, UpcallSize};
 use crate::ipc;
 use crate::memop;
-use crate::platform::chip::Chip;
+use crate::platform::chip::{Chip, KernelEntry, Next};
 use crate::platform::mpu::MPU;
 use crate::platform::platform::ContextSwitchCallback;
 use crate::platform::platform::KernelResources;
@@ -64,6 +64,13 @@ pub struct Kernel {
     /// The timeslice in progress, if the scheduler has picked a process to run
     /// and the kernel has not yet reported back why it stopped.
     timeslice: Cell<Option<Timeslice>>,
+
+    /// Whether an interrupt was serviced since the process of the timeslice in
+    /// progress last executed.
+    interrupted: Cell<bool>,
+
+    /// Whether the CPU sleeps, or is about to, and the watchdog is suspended.
+    asleep: Cell<bool>,
 }
 
 /// A process's turn to execute, from when the scheduler picks it until the
@@ -117,6 +124,8 @@ impl Kernel {
             grant_counter: Cell::new(0),
             grants_finalized: Cell::new(false),
             timeslice: Cell::new(None),
+            interrupted: Cell::new(false),
+            asleep: Cell::new(false),
         }
     }
 
@@ -380,6 +389,22 @@ impl Kernel {
         }
     }
 
+    /// Execute one deferred call, if there is any.
+    ///
+    /// This is for tests that a board runs before it calls
+    /// [`Kernel::kernel_loop()`]. After that, the kernel does this on its own.
+    ///
+    /// Interrupts are masked during such tests. To service them, the board must
+    /// call a function of its chip which polls for them.
+    pub fn execute_kernel_work<KR: KernelResources<C>, C: Chip>(
+        &self,
+        resources: &KR,
+        _capability: &dyn capabilities::MainLoopCapability,
+    ) {
+        resources.watchdog().tickle();
+        DeferredCall::service_next_pending();
+    }
+
     /// Perform one iteration of the core Tock kernel loop.
     ///
     /// This function is responsible for three main operations:
@@ -462,9 +487,10 @@ impl Kernel {
         }
     }
 
-    /// Main loop of the OS.
+    /// Start the OS, after the board finished its setup.
     ///
-    /// Most of the behavior of this loop is controlled by the [`Scheduler`]
+    /// How the kernel executes from here on is up to the chip: see
+    /// [`Chip::run()`]. When it executes what is mostly up to the [`Scheduler`]
     /// implementation in use.
     pub fn kernel_loop<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8>(
         &self,
@@ -476,9 +502,13 @@ impl Kernel {
         resources.watchdog().setup();
         // Before we begin, verify that deferred calls were soundly setup.
         DeferredCall::verify_setup();
-        loop {
-            self.kernel_loop_operation(resources, chip, ipc, false, capability);
-        }
+        chip.run(&RunningKernel {
+            kernel: self,
+            resources,
+            chip,
+            ipc,
+            capability,
+        })
     }
 
     /// Execute the process whose timeslice is in progress, if any, until the
@@ -537,6 +567,7 @@ impl Kernel {
             timer.start(length)
         }
         self.timeslice.set(Some(Timeslice { process, length_us }));
+        self.interrupted.set(false);
     }
 
     /// Continue the timeslice in progress until its process can execute, and
@@ -566,10 +597,15 @@ impl Kernel {
                 break process::StoppedExecutingReason::TimesliceExpired;
             }
 
-            // Check if the scheduler wishes to continue running this process.
-            if !resources
-                .scheduler()
-                .continue_process(process.processid(), chip)
+            // Without exception handlers that service interrupts, ones that are
+            // pending count too.
+            let interrupted = self.interrupted.get() || chip.has_pending_interrupts();
+            // Deferred calls go before processes. Otherwise, check if the
+            // scheduler wishes to continue running this process.
+            if DeferredCall::has_tasks()
+                || !resources
+                    .scheduler()
+                    .continue_process(process.processid(), interrupted)
             {
                 break process::StoppedExecutingReason::KernelPreemption;
             }
@@ -1490,5 +1526,121 @@ unsafe fn disable_app_mpu<C: Chip>(chip: &C) {
     // SAFETY: Same requirements as this function.
     unsafe {
         chip.mpu().disable_app_mpu();
+    }
+}
+
+/// The kernel together with everything a board passes to
+/// [`Kernel::kernel_loop()`].
+struct RunningKernel<'a, KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> {
+    kernel: &'a Kernel,
+    resources: &'a KR,
+    chip: &'a C,
+    ipc: Option<&'a ipc::IPC<NUM_PROCS>>,
+    capability: &'a dyn capabilities::MainLoopCapability,
+}
+
+impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> RunningKernel<'_, KR, C, NUM_PROCS> {
+    /// Continue the timeslice in progress until its process is live.
+    ///
+    /// Returns `false` if there is no timeslice in progress, or if it just ended.
+    fn resume(&self) -> bool {
+        while let Some(process) = self
+            .kernel
+            .resume_process(self.resources, self.chip, self.ipc)
+        {
+            // SAFETY: `resume_process()` set up and enabled the MPU for this
+            // process.
+            if unsafe { process.resume_from_handler() }.is_ok() {
+                self.kernel.interrupted.set(false);
+                return true;
+            }
+            // This leads to `ready()` returning `false`.
+            process.set_fault_state();
+        }
+        false
+    }
+}
+
+impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> KernelEntry
+    for RunningKernel<'_, KR, C, NUM_PROCS>
+{
+    unsafe fn interrupt(&self, interrupt: Option<u32>) {
+        // Only an interrupt ends sleeping.
+        if self.kernel.asleep.replace(false) {
+            self.resources.watchdog().resume();
+        }
+
+        // SAFETY: No process is live, and `resume_process()` enables this again
+        // before making one live.
+        unsafe {
+            disable_app_mpu(self.chip);
+        }
+
+        if let Some(interrupt) = interrupt {
+            self.chip.service_interrupt(interrupt);
+            self.kernel.interrupted.set(true);
+        }
+    }
+
+    unsafe fn process_stopped(&self) {
+        if let Some(Timeslice { process, .. }) = self.kernel.timeslice.get() {
+            let reason = process.stopped_in_handler();
+            // SAFETY: The process stopped, and this always gets enabled again
+            // before resuming a process.
+            unsafe {
+                disable_app_mpu(self.chip);
+            }
+            self.kernel
+                .handle_process_stopped(self.resources, process, reason);
+        }
+        self.resume();
+    }
+
+    unsafe fn schedule(&self) -> Next {
+        loop {
+            if self.resume() {
+                return Next::Process;
+            }
+            self.resources.watchdog().tickle();
+
+            // Ask the scheduler if we should do tasks inside of the kernel. A
+            // scheduler may want to prioritize processes instead, or there may be
+            // no kernel work to do. Only do one, so that interrupts are serviced
+            // in between.
+            let scheduler = self.resources.scheduler();
+            if scheduler.do_kernel_work_now(self.chip) {
+                DeferredCall::service_next_pending();
+                return Next::Again;
+            }
+
+            // No kernel work ready, so ask scheduler for a process.
+            match scheduler.next() {
+                SchedulingDecision::RunProcess((processid, timeslice_us)) => {
+                    if let Some(process) = self.kernel.get_process(processid) {
+                        self.kernel
+                            .start_timeslice(self.resources, process, timeslice_us);
+                    }
+                }
+                SchedulingDecision::TrySleep => {
+                    if DeferredCall::has_tasks() {
+                        return Next::Again;
+                    }
+                    self.resources.watchdog().suspend();
+                    self.kernel.asleep.set(true);
+                    self.chip.sleep();
+                    return Next::Sleep;
+                }
+            }
+        }
+    }
+
+    fn loop_operation(&self) {
+        self.kernel.kernel_loop_operation(
+            self.resources,
+            self.chip,
+            self.ipc,
+            false,
+            self.capability,
+        );
     }
 }

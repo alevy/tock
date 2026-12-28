@@ -1594,6 +1594,45 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
         switch_reason
     }
 
+    unsafe fn resume_from_handler(&self) -> Result<(), ()> {
+        self.stored_state.map_or(Err(()), |stored_state| {
+            // SAFETY: The caller ensures that the MPU is configured. The stored
+            // state is part of the process's memory, which remains allocated.
+            // The kernel only accesses it from exception handlers, and each of
+            // those first notes that the process stopped.
+            unsafe {
+                self.chip
+                    .userspace_kernel_boundary()
+                    .resume_process(stored_state);
+            }
+            Ok(())
+        })
+    }
+
+    fn stopped_in_handler(&self) -> Option<syscall::ContextSwitchReason> {
+        // The reason is large. Only move it once, as this is part of every system
+        // call.
+        self.stored_state.map(|stored_state| {
+            // SAFETY: We pass the start of process memory and the current
+            // `app_break`, and that range is accessible to the process.
+            let (switch_reason, stack_pointer) = unsafe {
+                self.chip.userspace_kernel_boundary().process_stopped(
+                    self.mem_start(),
+                    self.app_break.get(),
+                    stored_state,
+                )
+            };
+
+            // If the UKB implementation passed us a stack pointer, update our
+            // debugging state. This is completely optional.
+            if let Some(sp) = stack_pointer {
+                self.debug.set_new_app_stack_min_addr(sp.addr());
+            }
+
+            switch_reason
+        })
+    }
+
     fn debug_syscall_count(&self) -> usize {
         self.debug.get_syscall_count()
     }

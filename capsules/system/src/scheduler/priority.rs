@@ -16,7 +16,6 @@
 
 use kernel::Kernel;
 use kernel::capabilities::ProcessManagementCapability;
-use kernel::deferred_call::DeferredCall;
 use kernel::platform::chip::Chip;
 use kernel::process::ProcessId;
 use kernel::process::StoppedExecutingReason;
@@ -58,13 +57,12 @@ impl<C: Chip, CAP: ProcessManagementCapability> Scheduler<C> for PrioritySched<C
         })
     }
 
-    fn continue_process(&self, _: ProcessId, chip: &C) -> bool {
+    fn continue_process(&self, _: ProcessId, interrupted: bool) -> bool {
         // In addition to checking for interrupts, also checks if any higher
         // priority processes have become ready. This check is necessary because
         // a system call by this process could make another process ready, if
         // this app is communicating via IPC with a higher priority app.
-        !(chip.has_pending_interrupts()
-            || DeferredCall::has_tasks()
+        !(interrupted
             || self
                 .kernel
                 .process_iter_capability(&self.cap)

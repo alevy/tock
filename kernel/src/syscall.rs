@@ -631,12 +631,59 @@ pub trait UserspaceKernelBoundary {
     /// Calling this function requires that the MPU is properly configured for
     /// the process being switched to (as specified by a previous call to
     /// [`UserspaceKernelBoundary::set_process_function`]).
+    ///
+    /// Chips which execute the kernel from exception handlers don't implement
+    /// this, but [`UserspaceKernelBoundary::resume_process`] and
+    /// [`UserspaceKernelBoundary::process_stopped`].
     unsafe fn switch_to_process(
         &self,
-        accessible_memory_start: *const u8,
-        app_brk: *const u8,
-        state: &mut Self::StoredState,
-    ) -> (ContextSwitchReason, Option<*const u8>);
+        _accessible_memory_start: *const u8,
+        _app_brk: *const u8,
+        _state: &mut Self::StoredState,
+    ) -> (ContextSwitchReason, Option<*const u8>) {
+        // Only until all chips execute the kernel from exception handlers.
+        unimplemented!()
+    }
+
+    /// Arrange for a process to execute once the current exception handler
+    /// returns.
+    ///
+    /// Together with [`UserspaceKernelBoundary::process_stopped`] this replaces
+    /// [`UserspaceKernelBoundary::switch_to_process`] on chips that execute the
+    /// kernel from exception handlers.
+    ///
+    /// # Safety
+    ///
+    /// The MPU must be properly configured for the process being switched to.
+    ///
+    /// `state` must remain valid, and must not be accessed, until the process
+    /// stopped.
+    unsafe fn resume_process(&self, _state: &mut Self::StoredState) {
+        // Only until all chips execute the kernel from exception handlers.
+        unimplemented!()
+    }
+
+    /// Determine why a process stopped, from the handler of the exception which
+    /// stopped it.
+    ///
+    /// The arguments and return value are those of
+    /// [`UserspaceKernelBoundary::switch_to_process`].
+    ///
+    /// # Safety
+    ///
+    /// This function guarantees that it if needs to change process memory, it
+    /// will only change memory starting at `accessible_memory_start` and before
+    /// `app_brk`. The caller is responsible for guaranteeing that those
+    /// pointers are valid for the process.
+    unsafe fn process_stopped(
+        &self,
+        _accessible_memory_start: *const u8,
+        _app_brk: *const u8,
+        _state: &mut Self::StoredState,
+    ) -> (ContextSwitchReason, Option<*const u8>) {
+        // Only until all chips execute the kernel from exception handlers.
+        unimplemented!()
+    }
 
     /// Display architecture specific (e.g. CPU registers or status flags) data
     /// for a process identified by the stored state for that process.
