@@ -1471,6 +1471,30 @@ impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> KernelEntry
 
     unsafe fn process_stopped(&self) {
         self.handle_process_stopped();
+        // Fast path for system calls after which the process just continues. The
+        // scheduler timer is still armed. If the timeslice expired in the
+        // meantime, its interrupt is pending, and stops the process.
+        if let Some(Timeslice { process, .. }) = self.kernel.timeslice.get() {
+            if matches!(process.get_state(), process::State::Running) {
+                // No interrupt was serviced since the process executed.
+                if !DeferredCall::has_tasks()
+                    && self
+                        .resources
+                        .scheduler()
+                        .continue_process(process.processid(), false)
+                {
+                    self.resources
+                        .context_switch_callback()
+                        .context_switch_hook(process);
+                    process.setup_mpu();
+                    self.chip.mpu().enable_app_mpu();
+                    // SAFETY: The MPU is set up and enabled for this process. If
+                    // this fails, no process is live, and `schedule()` is next.
+                    let _ = unsafe { process.resume_from_handler() };
+                }
+                return;
+            }
+        }
         self.resume();
     }
 
