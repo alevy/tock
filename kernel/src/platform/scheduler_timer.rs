@@ -50,7 +50,7 @@ use core::num::NonZeroU32;
 /// called.
 ///
 /// Implementations must take care when using interrupts. Since the
-/// `SchedulerTimer` is used in the core kernel loop and scheduler, top half
+/// `SchedulerTimer` is used in the core kernel and scheduler, top half
 /// interrupt handlers may not have executed before `SchedulerTimer` functions
 /// are called. In particular, implementations on top of virtualized timers may
 /// receive the interrupt fired upcall "late" (i.e. after the kernel calls

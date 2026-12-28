@@ -71,28 +71,15 @@ pub trait Chip {
 
     /// Service a single interrupt.
     ///
-    /// The kernel calls this from [`KernelEntry::interrupt()`]. Only chips which
-    /// execute the kernel from exception handlers need this.
-    fn service_interrupt(&self, _interrupt: u32) {
-        // Only until all chips execute the kernel from exception handlers.
-        unimplemented!()
-    }
+    /// The kernel calls this from [`KernelEntry::interrupt()`].
+    fn service_interrupt(&self, interrupt: u32);
 
     /// Hand control to the kernel, after the board finished its setup.
     ///
-    /// By default this executes the kernel as a loop, which polls for
-    /// interrupts and switches to processes.
-    ///
-    /// A chip can instead execute the kernel from exception handlers. This
-    /// function must then arrange for those to call the methods of
-    /// [`KernelEntry`], and cause [`KernelEntry::schedule()`] to be called for
-    /// the first time.
-    fn run(&self, kernel: &dyn KernelEntry) -> ! {
-        // Only until all chips execute the kernel from exception handlers.
-        loop {
-            kernel.loop_operation();
-        }
-    }
+    /// The kernel executes from exception handlers. This function must arrange
+    /// for those to call the methods of [`KernelEntry`], and then cause
+    /// [`KernelEntry::schedule()`] to be called for the first time.
+    fn run(&self, kernel: &dyn KernelEntry) -> !;
 
     /// Returns a reference to the implementation for the MPU on this chip.
     fn mpu(&self) -> &Self::MPU;
@@ -106,12 +93,9 @@ pub trait Chip {
     /// interrupts to still be active so that the next interrupt event wakes the
     /// chip and resumes the scheduler.
     ///
-    /// The kernel loop calls this with interrupts masked, and expects the CPU to
-    /// sleep here.
-    ///
-    /// [`KernelEntry::schedule()`] also calls this with interrupts masked, and then
-    /// returns [`Next::Sleep`]. Depending on the architecture, the CPU then sleeps
-    /// in either place:
+    /// The kernel calls this from [`KernelEntry::schedule()`], with interrupts
+    /// masked, and then returns [`Next::Sleep`]. Depending on the architecture,
+    /// the CPU sleeps in either place:
     ///
     /// - Here. This then returns once an interrupt is pending, without servicing
     ///   it.
@@ -213,11 +197,6 @@ pub trait KernelEntry {
     /// Only an exception handler may call this, and only while no other method
     /// of this trait is executing, and while no process is live.
     unsafe fn schedule(&self) -> Next;
-
-    /// Execute one iteration of the kernel's main loop.
-    ///
-    /// Only until all chips execute the kernel from exception handlers.
-    fn loop_operation(&self);
 }
 
 /// What an exception handler must do after [`KernelEntry::schedule()`].

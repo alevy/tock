@@ -98,6 +98,6 @@ pub enum SchedulingDecision {
 
     /// Tell the kernel to go to sleep. Notably, if the scheduler asks the
     /// kernel to sleep when kernel tasks are ready, the kernel will not sleep,
-    /// and will instead restart the main loop and call `next()` again.
+    /// and will instead do those first and then call `next()` again.
     TrySleep,
 }

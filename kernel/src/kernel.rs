@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright Tock Contributors 2022.
 
-//! Tock's main kernel loop, scheduler loop, and Scheduler trait.
+//! Tock's core kernel, which handles exceptions and executes processes.
 //!
 //! This module also includes utility functions that are commonly used by
 //! scheduler policy implementations. Scheduling policy (round robin, priority,
@@ -405,91 +405,9 @@ impl Kernel {
         DeferredCall::service_next_pending();
     }
 
-    /// Perform one iteration of the core Tock kernel loop.
-    ///
-    /// This function is responsible for three main operations:
-    ///
-    /// 1. Check if the kernel itself has any work to be done and if the
-    ///    scheduler wants to complete that work now. If so, it allows the
-    ///    kernel to run.
-    /// 2. Check if any processes have any work to be done, and if so if the
-    ///    scheduler wants to allow any processes to run now, and if so which
-    ///    one.
-    /// 3. After ensuring the scheduler does not want to complete any kernel or
-    ///    process work (or there is no work to be done), are there are no
-    ///    outstanding interrupts to handle, put the chip to sleep.
-    ///
-    /// This function has one configuration option: `no_sleep`. If that argument
-    /// is set to true, the kernel will never attempt to put the chip to sleep,
-    /// and this function can be called again immediately.
-    pub fn kernel_loop_operation<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8>(
-        &self,
-        resources: &KR,
-        chip: &C,
-        ipc: Option<&ipc::IPC<NUM_PROCS>>,
-        no_sleep: bool,
-        _capability: &dyn capabilities::MainLoopCapability,
-    ) {
-        self.schedule(resources, chip, no_sleep);
-        self.do_timeslice(resources, chip, ipc);
-    }
-
-    /// Execute kernel work if there is any. Otherwise, start a timeslice for the
-    /// process chosen by the scheduler, or sleep unless `no_sleep` is set.
-    fn schedule<KR: KernelResources<C>, C: Chip>(&self, resources: &KR, chip: &C, no_sleep: bool) {
-        let scheduler = resources.scheduler();
-
-        resources.watchdog().tickle();
-        // Ask the scheduler if we should do tasks inside of the kernel,
-        // such as handle interrupts. A scheduler may want to prioritize
-        // processes instead, or there may be no kernel work to do.
-        match scheduler.do_kernel_work_now(chip) {
-            true => {
-                // Execute kernel work. This includes handling
-                // interrupts and is how code in the chips/ and capsules
-                // crates is able to execute.
-                scheduler.execute_kernel_work(chip);
-            }
-            false => {
-                // No kernel work ready, so ask scheduler for a process.
-                match scheduler.next() {
-                    SchedulingDecision::RunProcess((processid, timeslice_us)) => {
-                        if let Some(process) = self.get_process(processid) {
-                            self.start_timeslice(resources, process, timeslice_us);
-                        }
-                    }
-                    SchedulingDecision::TrySleep => {
-                        // For testing, it may be helpful to
-                        // disable sleeping the chip in case
-                        // the running test does not generate
-                        // any interrupts.
-                        if !no_sleep {
-                            chip.with_interrupts_disabled(|| {
-                                // Cannot sleep if interrupts are pending,
-                                // as on most platforms unhandled interrupts
-                                // will wake the device. Also, if the only
-                                // pending interrupt occurred after the
-                                // scheduler decided to put the chip to
-                                // sleep, but before this atomic section
-                                // starts, the interrupt will not be
-                                // serviced and the chip will never wake
-                                // from sleep.
-                                if !chip.has_pending_interrupts() && !DeferredCall::has_tasks() {
-                                    resources.watchdog().suspend();
-                                    chip.sleep();
-                                    resources.watchdog().resume();
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Start the OS, after the board finished its setup.
     ///
-    /// How the kernel executes from here on is up to the chip: see
+    /// From here on, the kernel only executes when an exception occurs: see
     /// [`Chip::run()`]. When it executes what is mostly up to the [`Scheduler`]
     /// implementation in use.
     pub fn kernel_loop<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8>(
@@ -497,7 +415,7 @@ impl Kernel {
         resources: &KR,
         chip: &C,
         ipc: Option<&ipc::IPC<NUM_PROCS>>,
-        capability: &dyn capabilities::MainLoopCapability,
+        _capability: &dyn capabilities::MainLoopCapability,
     ) -> ! {
         resources.watchdog().setup();
         // Before we begin, verify that deferred calls were soundly setup.
@@ -507,35 +425,7 @@ impl Kernel {
             resources,
             chip,
             ipc,
-            capability,
         })
-    }
-
-    /// Execute the process whose timeslice is in progress, if any, until the
-    /// timeslice ends.
-    ///
-    /// System calls from the process are handled in the kernel, *by the kernel
-    /// thread* in this function, and the syscall return value is set for the
-    /// process immediately.
-    fn do_timeslice<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8>(
-        &self,
-        resources: &KR,
-        chip: &C,
-        ipc: Option<&ipc::IPC<NUM_PROCS>>,
-    ) {
-        while let Some(process) = self.resume_process(resources, chip, ipc) {
-            // SAFETY: `resume_process()` just set up and enabled the MPU for the
-            // process it returned, ensuring it will be correctly configured when
-            // the process executes.
-            let reason = unsafe { process.switch_to() };
-            resources.scheduler_timer().disarm();
-            // SAFETY: The process stopped, and `resume_process()` always enables
-            // this again before it returns a process to switch to.
-            unsafe {
-                disable_app_mpu(chip);
-            }
-            self.handle_process_stopped(resources, process, reason);
-        }
     }
 
     /// Begin a timeslice for a process chosen by the scheduler.
@@ -546,11 +436,12 @@ impl Kernel {
     /// 1. `start_timeslice()`, when the scheduler picks a process.
     /// 2. [`Self::resume_process()`], each time before switching to the process.
     ///    This also decides when the timeslice is over, and tells the scheduler.
-    /// 3. [`Self::handle_process_stopped()`], each time the process returns to
-    ///    the kernel.
+    /// 3. `RunningKernel::handle_process_stopped()`, each time the process makes a
+    ///    system call or faults.
     ///
-    /// None of these switches to the process, so nothing about the timeslice
-    /// needs to be kept on the kernel's stack while the process executes.
+    /// None of these switches to the process. That only happens once the
+    /// exception handler returns, so nothing about the timeslice is kept on the
+    /// kernel's stack while the process executes.
     ///
     /// If `timeslice_us` is `None` the process runs without a time limit, even
     /// if the chip provides a real scheduler timer. If it is smaller than
@@ -570,10 +461,9 @@ impl Kernel {
         self.interrupted.set(false);
     }
 
-    /// Continue the timeslice in progress until its process can execute, and
-    /// return that process for the caller to switch to.
+    /// Continue the timeslice in progress until its process is live.
     ///
-    /// Returns `None` if there is no timeslice in progress, or if it just ended.
+    /// Returns `false` if there is no timeslice in progress, or if it just ended.
     /// In the latter case this has told the scheduler why, and how long the
     /// process executed.
     fn resume_process<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8>(
@@ -581,8 +471,10 @@ impl Kernel {
         resources: &KR,
         chip: &C,
         ipc: Option<&crate::ipc::IPC<NUM_PROCS>>,
-    ) -> Option<&'static dyn process::Process> {
-        let Timeslice { process, length_us } = self.timeslice.get()?;
+    ) -> bool {
+        let Some(Timeslice { process, length_us }) = self.timeslice.get() else {
+            return false;
+        };
         let timer = resources.scheduler_timer();
 
         // This loops because delivering an upcall makes a yielded process
@@ -640,7 +532,14 @@ impl Kernel {
                     if length_us.is_some() {
                         timer.arm();
                     }
-                    return Some(process);
+
+                    // SAFETY: The MPU is set up and enabled for this process.
+                    if unsafe { process.resume_from_handler() }.is_ok() {
+                        self.interrupted.set(false);
+                        return true;
+                    }
+                    // This leads to `ready()` returning `false`.
+                    process.set_fault_state();
                 }
                 process::State::Yielded => {
                     // If the process is yielded or hasn't been started it is
@@ -769,37 +668,7 @@ impl Kernel {
             }
         });
         self.end_timeslice(resources, return_reason, time_executed_us);
-        None
-    }
-
-    /// Handle why a process stopped, after switching to it.
-    fn handle_process_stopped<KR: KernelResources<C>, C: Chip>(
-        &self,
-        resources: &KR,
-        process: &dyn process::Process,
-        reason: Option<ContextSwitchReason>,
-    ) {
-        match reason {
-            Some(ContextSwitchReason::SyscallFired { syscall }) => {
-                self.handle_syscall(resources, process, &syscall)
-            }
-            // Whether the timeslice expired is checked before resuming.
-            Some(ContextSwitchReason::Interrupted) => {}
-            Some(ContextSwitchReason::Fault) => {
-                // The app faulted, check if the chip wants to handle the fault.
-                if resources
-                    .process_fault()
-                    .process_fault_hook(process)
-                    .is_err()
-                {
-                    // Let process deal with it as appropriate.
-                    process.set_fault_state();
-                }
-            }
-            // Something went wrong when switching to this process. Indicate
-            // this by putting it in a fault state.
-            None => process.set_fault_state(),
-        }
+        false
     }
 
     /// Finish a timeslice, and tell the scheduler why the process stopped and
@@ -1536,28 +1405,46 @@ struct RunningKernel<'a, KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> {
     resources: &'a KR,
     chip: &'a C,
     ipc: Option<&'a ipc::IPC<NUM_PROCS>>,
-    capability: &'a dyn capabilities::MainLoopCapability,
 }
 
 impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> RunningKernel<'_, KR, C, NUM_PROCS> {
-    /// Continue the timeslice in progress until its process is live.
-    ///
-    /// Returns `false` if there is no timeslice in progress, or if it just ended.
-    fn resume(&self) -> bool {
-        while let Some(process) = self
-            .kernel
-            .resume_process(self.resources, self.chip, self.ipc)
-        {
-            // SAFETY: `resume_process()` set up and enabled the MPU for this
-            // process.
-            if unsafe { process.resume_from_handler() }.is_ok() {
-                self.kernel.interrupted.set(false);
-                return true;
-            }
-            // This leads to `ready()` returning `false`.
-            process.set_fault_state();
+    /// Handle why the live process stopped.
+    fn handle_process_stopped(&self) {
+        let Some(Timeslice { process, .. }) = self.kernel.timeslice.get() else {
+            return;
+        };
+        let reason = process.stopped_in_handler();
+        // SAFETY: The process stopped, and this always gets enabled again before
+        // resuming a process.
+        unsafe {
+            disable_app_mpu(self.chip);
         }
-        false
+        match reason {
+            Some(ContextSwitchReason::SyscallFired { syscall }) => {
+                self.kernel
+                    .handle_syscall(self.resources, process, &syscall)
+            }
+            // Whether the timeslice expired is checked before resuming.
+            Some(ContextSwitchReason::Interrupted) => {}
+            Some(ContextSwitchReason::Fault) => {
+                // The app faulted, check if the chip wants to handle the fault.
+                if self
+                    .resources
+                    .process_fault()
+                    .process_fault_hook(process)
+                    .is_err()
+                {
+                    process.set_fault_state();
+                }
+            }
+            // The process has no stored state, so it can't execute.
+            None => process.set_fault_state(),
+        }
+    }
+
+    fn resume(&self) -> bool {
+        self.kernel
+            .resume_process(self.resources, self.chip, self.ipc)
     }
 }
 
@@ -1583,16 +1470,7 @@ impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> KernelEntry
     }
 
     unsafe fn process_stopped(&self) {
-        if let Some(Timeslice { process, .. }) = self.kernel.timeslice.get() {
-            let reason = process.stopped_in_handler();
-            // SAFETY: The process stopped, and this always gets enabled again
-            // before resuming a process.
-            unsafe {
-                disable_app_mpu(self.chip);
-            }
-            self.kernel
-                .handle_process_stopped(self.resources, process, reason);
-        }
+        self.handle_process_stopped();
         self.resume();
     }
 
@@ -1632,15 +1510,5 @@ impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> KernelEntry
                 }
             }
         }
-    }
-
-    fn loop_operation(&self) {
-        self.kernel.kernel_loop_operation(
-            self.resources,
-            self.chip,
-            self.ipc,
-            false,
-            self.capability,
-        );
     }
 }

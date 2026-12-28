@@ -35,8 +35,8 @@
 //! registered. By default this is set to 32. To support more deferred calls,
 //! this file would need to be modified to use a larger variable for `BITMASK`
 //! (e.g. `BITMASK` could be a u64 and the array size increased to 64). If more
-//! than 32 deferred calls are created, the kernel will panic at the beginning
-//! of the kernel loop.
+//! than 32 deferred calls are created, the kernel will panic when the
+//! board calls `Kernel::kernel_loop()`.
 //!
 //! ```rust
 //! use kernel::deferred_call::{DeferredCall, DeferredCallClient};
@@ -226,9 +226,9 @@ impl DeferredCall {
     fn register_internal_non_generic(&self, handler: DynDefCallRef<'static>) {
         if let Some(defcalls) = DEFCALLS.get() {
             if self.idx >= defcalls.len() {
-                // This error will be caught by the scheduler at the beginning of
-                // the kernel loop, which is much better than panicking here, before
-                // the debug writer is setup. Also allows a single panic for
+                // This error will be caught by `Kernel::kernel_loop()`, which is
+                // much better than panicking here, before the debug writer is
+                // setup. Also allows a single panic for
                 // creating too many deferred calls instead of NUM_DCS panics (this
                 // function is monomorphized).
                 return;
@@ -289,7 +289,7 @@ impl DeferredCall {
         BITMASK.get().is_some_and(|b| b.get() != 0)
     }
 
-    /// This function should be called at the beginning of the kernel loop to
+    /// This function should be called before the kernel starts executing, to
     /// verify that deferred calls have been correctly initialized. This
     /// function verifies three things:
     ///
