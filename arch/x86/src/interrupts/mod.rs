@@ -4,17 +4,10 @@
 
 //! Facilities for handling interrupts and CPU exceptions
 
-mod handlers;
 mod idt;
-mod poller;
-
-pub use self::poller::InterruptPoller;
 
 #[cfg(target_arch = "x86")]
 mod handler_stubs;
-
-#[cfg(target_arch = "x86")]
-mod handler_entry;
 
 /// Total number of interrupt vectors.
 pub const NUM_VECTORS: usize = 256;
@@ -27,8 +20,6 @@ pub const SYSCALL_VECTOR: u8 = 0x40;
 pub const IDT_RESERVED_EXCEPTIONS: u8 = 32;
 
 /// Performs global initialization of interrupt handling.
-///
-/// After calling this function, [`InterruptPoller`] can be used to poll for and handle interrupts.
 ///
 /// # Safety
 ///

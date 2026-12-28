@@ -69,24 +69,7 @@
 //! itself a larger stack.
 
 mod context;
-use context::UserContext;
+pub(crate) use context::UserContext;
 
 mod boundary_impl;
 pub use self::boundary_impl::Boundary;
-
-#[cfg(target_arch = "x86")]
-mod switch_to_user;
-
-#[cfg(target_arch = "x86")]
-mod return_from_user;
-
-// `allow(unsupported_calling_conventions)`: cdecl is not valid when testing
-// this code on an x86_64 machine. This avoids a warning until a more permanent
-// fix is decided. See: https://github.com/tock/tock/pull/4662
-#[allow(unsupported_calling_conventions)]
-extern "cdecl" {
-    /// Performs a context switch to the given process.
-    ///
-    /// See _switch_to_user.s_ for complete details.
-    fn switch_to_user(context: *mut UserContext, error_code: *mut u32) -> u32;
-}

@@ -5,11 +5,11 @@
 use core::fmt::Write;
 
 use kernel::component::Component;
-use kernel::platform::chip::{Chip, InterruptService};
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 use x86::mpu::PagingMPU;
 use x86::registers::bits32::paging::{PD, PT};
 use x86::support;
-use x86::{Boundary, InterruptPoller};
+use x86::{Boundary, direct};
 
 use crate::keyboard::Ps2Keyboard;
 use crate::pic::PIC1_OFFSET;
@@ -160,78 +160,36 @@ impl<'a, I1: InterruptService, I2: InterruptService, const PR: u16> Chip for Pc<
         &self.syscall
     }
 
-    fn service_pending_interrupts(&self) {
-        InterruptPoller::access(|poller| {
-            while let Some(num) = poller.next_pending() {
-                let mut handled = true;
-                match self.default_peripherals.service_interrupt(num) {
-                    true => {}
-                    false => {
-                        // Convert back to physical interrupt line number before passing to
-                        // board-specific handler
-                        let phys_num = num - PIC1_OFFSET as u32;
-                        handled = self.board_peripherals.service_interrupt(phys_num);
-                    }
-                }
-                poller.clear_pending(num);
+    fn service_interrupt(&self, num: u32) {
+        let handled = self.default_peripherals.service_interrupt(num) || {
+            // Convert back to physical interrupt line number before passing to
+            // board-specific handler
+            let phys_num = num - PIC1_OFFSET as u32;
+            self.board_peripherals.service_interrupt(phys_num)
+        };
 
-                // Unmask the interrupt so it can fire again, but only if we know how to handle it
-                if handled {
-                    unsafe {
-                        crate::pic::unmask(num);
-                    }
-                } else {
-                    kernel::debug!("Unhandled external interrupt {} left masked", num);
-                }
+        if !handled {
+            kernel::debug!("Unhandled external interrupt {} left masked", num);
+        }
+
+        // Safety: Interrupts are masked, and this is only called for an interrupt that the CPU took
+        // and that wasn't completed yet.
+        unsafe {
+            if !handled {
+                crate::pic::mask(num);
             }
-        })
-    }
-
-    fn has_pending_interrupts(&self) -> bool {
-        InterruptPoller::access(|poller| poller.next_pending().is_some())
-    }
-
-    #[cfg(target_arch = "x86")]
-    fn sleep(&self) {
-        use x86::registers::bits32::eflags::{self, EFLAGS};
-
-        // On conventional embedded architectures like ARM and RISC-V, interrupts must be disabled
-        // before going to sleep. But on x86 it is the opposite; we must ensure interrupts are
-        // enabled before issuing the HLT instruction. Otherwise we will never wake up.
-        let eflags = unsafe { eflags::read() };
-        let enabled = eflags.0.is_set(EFLAGS::FLAGS_IF);
-
-        if enabled {
-            // Interrupts are already enabled, so go ahead and HLT.
-            //
-            // Safety: Assume we are running in ring zero.
-            unsafe {
-                x86::halt();
-            }
-        } else {
-            // We need to re-enable interrupts before HLT-ing. We use inline assembly to guarantee
-            // these instructions are executed back-to-back.
-            //
-            // Safety:
-            //
-            // As above, assume we are running in ring zero.
-            //
-            // Strictly speaking, this could cause to a TOCTOU race condition if `sleep` is called
-            // within an `atomic` block, because interrupt handlers would be executed. Solving this
-            // properly would require deep changes to Tock's `Chip` trait and kernel logic.
-            //
-            // In practice this doesn't seem to be an issue. `sleep` is only ever called once at the
-            // end of the kernel's main loop, and that code does not appear to be vulnerable to the
-            // TOCTOU.
-            unsafe {
-                core::arch::asm!("sti; hlt; cli");
-            }
+            // Only do this after servicing the interrupt. Otherwise, one that is level-triggered
+            // would become pending again.
+            crate::pic::eoi(num);
         }
     }
 
-    #[cfg(not(target_arch = "x86"))]
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        direct::run(kernel)
+    }
+
     fn sleep(&self) {
-        unimplemented!()
+        direct::wait_for_interrupt();
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

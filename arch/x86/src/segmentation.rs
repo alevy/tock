@@ -32,7 +32,8 @@
 //!
 //! The sole purpose of this TSS is to enable stack switching when transitioning from user to kernel
 //! mode. When an interrupt occurs in user mode, the hardware uses the `ss0` and `esp0` fields of
-//! the TSS to locate the kernel's stack.
+//! the TSS to locate the stack to push the state of the user mode code to. See [`crate::direct`] for
+//! what this crate sets `esp0` to.
 //!
 //! Apart from that, the global TSS is unused. In particular, this crate does _not_ use hardware
 //! task management.
@@ -70,7 +71,7 @@ pub const USER_CODE: SegmentSelector = SegmentSelector::new(4, Ring::Ring3);
 pub const USER_DATA: SegmentSelector = SegmentSelector::new(5, Ring::Ring3);
 
 /// Static storage for a global TSS
-static mut TSS_INSTANCE: TaskStateSegment = TaskStateSegment::new();
+pub(crate) static mut TSS_INSTANCE: TaskStateSegment = TaskStateSegment::new();
 
 /// Initializes the global TSS instance and returns a descriptor for it.
 ///
@@ -91,26 +92,6 @@ unsafe fn init_tss() -> Descriptor {
         .present()
         .avl()
         .finish()
-}
-
-/// Sets the stack pointer to use for handling interrupts from user mode.
-///
-/// # Safety
-///
-/// When handling interrupts that occur during user mode, the context switching logic has very
-/// specific expectations about the layout of the kernel's stack frame. See _return_from_user.rs_ for
-/// complete details.
-///
-/// When calling this function, the stack frame referenced by `esp` must meet these expectations.
-// `allow(unsupported_calling_conventions)`: cdecl is not valid when testing
-// this code on an x86_64 machine. This avoids a warning until a more permanent
-// fix is decided. See: https://github.com/tock/tock/pull/4662
-#[allow(unsupported_calling_conventions)]
-#[no_mangle]
-pub unsafe extern "cdecl" fn set_tss_esp0(esp: u32) {
-    unsafe {
-        TSS_INSTANCE.esp0 = esp;
-    }
 }
 
 /// Performs global initialization of memory segmentation.

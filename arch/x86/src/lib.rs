@@ -8,22 +8,9 @@
 //!
 //! Once initialized, this crate assumes ownership of the CPU's interrupt handling facilities.
 //!
-//! Interrupts from external devices are handled by calling an extern function named
-//! `_handle_external_interrupt`, which must be defined by the chip or board crate. This function
-//! must have a `cdecl` ABI and must accept a single `u32` argument which is the number of the
-//! external interrupt.
-//!
-//! The `_handle_external_interrupt` function should typically perform the following tasks:
-//!
-//! 1. Call [`InterruptPoller::set_pending`] to mark the given interrupt as pending
-//! 2. Send an EOI signal to any relevant interrupt controllers
-//!
-//! Any other logic needed to service the interrupt (for instance, reading from buffers or re-arming
-//! hardware) should typically be performed within the current chip's `service_pending_interrupts`
-//! method.
-//!
-//! Apart from external interrupts, all other interrupt categories such as CPU exceptions or system
-//! calls are handled internally by this crate.
+//! Once the chip calls [`direct::run()`], this crate calls into the kernel for interrupts from
+//! external devices, system calls and CPU exceptions of processes. See [`direct`] for how that works,
+//! and what the chip must do. CPU exceptions of the kernel cause a panic.
 //!
 //! # Safety
 //!
@@ -41,9 +28,10 @@ pub use boundary::Boundary;
 
 mod interrupts;
 pub use interrupts::IDT_RESERVED_EXCEPTIONS;
-pub use interrupts::InterruptPoller;
 
 mod segmentation;
+
+pub mod direct;
 
 pub mod support;
 

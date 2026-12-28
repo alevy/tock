@@ -6,6 +6,7 @@ use core::fmt::{self, Display, Formatter};
 use core::mem::size_of;
 use core::ptr;
 
+use crate::interrupts::IDT_RESERVED_EXCEPTIONS;
 use crate::registers::irq::EXCEPTIONS;
 
 /// Stored CPU state of a user-mode app
@@ -18,30 +19,34 @@ use crate::registers::irq::EXCEPTIONS;
 #[repr(C)]
 #[derive(Default)]
 pub struct UserContext {
-    pub eax: u32,    // Offset:  0
-    pub ebx: u32,    // Offset:  4
-    pub ecx: u32,    // Offset:  8
-    pub edx: u32,    // Offset: 12
-    pub esi: u32,    // Offset: 16
-    pub edi: u32,    // Offset: 20
-    pub ebp: u32,    // Offset: 24
-    pub esp: u32,    // Offset: 28
-    pub eip: u32,    // Offset: 32
-    pub eflags: u32, // Offset: 36
-    pub cs: u32,     // Offset: 40
-    pub ss: u32,     // Offset: 44
-    pub ds: u32,     // Offset: 48
-    pub es: u32,     // Offset: 52
-    pub fs: u32,     // Offset: 56
-    pub gs: u32,     // Offset: 60
+    pub gs: u32,
+    pub fs: u32,
+    pub es: u32,
+    pub ds: u32,
 
-    /// If the process triggers a CPU exception, this field will be populated with the
-    /// exception number. Otherwise this field must remain as zero.
-    pub exception: u8,
+    // As pushed by `pushad`
+    pub edi: u32,
+    pub esi: u32,
+    pub ebp: u32,
+    /// Stack pointer when executing `pushad`, which is of no use
+    _esp: u32,
+    pub ebx: u32,
+    pub edx: u32,
+    pub ecx: u32,
+    pub eax: u32,
 
-    /// If the process triggers a CPU exception with an associated error code, this field will be
-    /// populated with the error code value. Otherwise this field must remain zero.
+    // As pushed by the handler stubs
+    /// Vector of the interrupt or exception that stopped the process
+    pub vector: u32,
+    /// Error code of the exception that stopped the process, or zero
     pub err_code: u32,
+
+    // As pushed by the CPU
+    pub eip: u32,
+    pub cs: u32,
+    pub eflags: u32,
+    pub esp: u32,
+    pub ss: u32,
 }
 
 impl UserContext {
@@ -176,12 +181,12 @@ impl Display for UserContext {
             self.fs, self.gs
         )?;
 
-        if self.exception != 0 || self.err_code != 0 {
+        if self.vector < u32::from(IDT_RESERVED_EXCEPTIONS) {
             writeln!(f)?;
-            if let Some(msg) = EXCEPTIONS.get(self.exception as usize) {
+            if let Some(msg) = EXCEPTIONS.get(self.vector as usize) {
                 writeln!(f, " Exception: {}", msg)?;
             } else {
-                writeln!(f, " Exception Number: {}", self.exception)?;
+                writeln!(f, " Exception Number: {}", self.vector)?;
             }
             writeln!(f, " Error code: {:#010x}", self.err_code)?;
         }

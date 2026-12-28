@@ -433,7 +433,7 @@ impl Ps2Controller {
 
     /// Producer-side enqueue: push one scan-code byte into the ring buffer.
     /// Safe without masking on x86_q35: both `handle_interrupt()` and
-    /// deferred calls run on the kernel main loop (no preemption).
+    /// deferred calls run in the kernel (no preemption).
     #[inline(always)]
     fn push_code(&self, b: u8) {
         let h = self.head.get();

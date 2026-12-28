@@ -3,6 +3,7 @@
 // Copyright Tock Contributors 2024.
 
 use core::fmt::Write;
+use core::sync::atomic::Ordering;
 
 use crate::registers::bits32::eflags::{EFLAGS, EFlags};
 
@@ -10,6 +11,7 @@ use kernel::ErrorCode;
 use kernel::process::FunctionCall;
 use kernel::syscall::{ContextSwitchReason, SyscallReturn, UserspaceKernelBoundary};
 
+use crate::direct;
 use crate::interrupts::{IDT_RESERVED_EXCEPTIONS, SYSCALL_VECTOR};
 use crate::segmentation::{USER_CODE, USER_DATA};
 
@@ -79,6 +81,11 @@ impl UserspaceKernelBoundary for Boundary {
         state.es = USER_DATA.bits() as u32;
         state.fs = USER_DATA.bits() as u32;
         state.gs = USER_DATA.bits() as u32;
+
+        // Zero would be an exception. The kernel can restart a process between when an interrupt
+        // stopped it and when it determines why the process stopped, so keep that an interrupt.
+        state.vector = IDT_RESERVED_EXCEPTIONS as u32;
+        state.err_code = 0;
 
         Ok(())
     }
@@ -176,27 +183,18 @@ impl UserspaceKernelBoundary for Boundary {
         Ok(())
     }
 
-    unsafe fn switch_to_process(
+    unsafe fn resume_process(&self, state: &mut Self::StoredState) {
+        direct::LIVE_PROCESS.store(state, Ordering::Relaxed);
+    }
+
+    unsafe fn process_stopped(
         &self,
         accessible_memory_start: *const u8,
         app_brk: *const u8,
         state: &mut Self::StoredState,
     ) -> (ContextSwitchReason, Option<*const u8>) {
-        // Sanity check: don't try to run a faulted app
-        if state.exception != 0 || state.err_code != 0 {
-            let stack_ptr = state.esp as *mut u8;
-            return (ContextSwitchReason::Fault, Some(stack_ptr));
-        }
-
-        let mut err_code = 0;
-        let int_num = unsafe { super::switch_to_user(state, &mut err_code) };
-
-        let reason = match int_num as u8 {
-            0..IDT_RESERVED_EXCEPTIONS => {
-                state.exception = int_num as u8;
-                state.err_code = err_code;
-                ContextSwitchReason::Fault
-            }
+        let reason = match state.vector as u8 {
+            0..IDT_RESERVED_EXCEPTIONS => ContextSwitchReason::Fault,
 
             SYSCALL_VECTOR => {
                 let num = state.eax as u8;
