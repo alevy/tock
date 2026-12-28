@@ -5,9 +5,10 @@
 //! Chip trait setup.
 
 use core::fmt::Write;
-use cortexm7::{CortexM7, CortexMVariant};
+use cortexm7::CortexM7;
+use cortexm7::CortexMVariant;
 use kernel::debug;
-use kernel::platform::chip::{Chip, InterruptService};
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 use crate::nvic;
 
@@ -120,18 +121,14 @@ impl<I: InterruptService + 'static> Chip for Imxrt10xx<I> {
         cortexm7::nvic::enable_all();
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = cortexm7::nvic::next_pending() {
-            let handled = self.interrupt_service.service_interrupt(interrupt);
-            assert!(handled, "Unhandled interrupt number {}", interrupt);
-            let n = cortexm7::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm7::nvic::has_pending()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm7::direct::run(kernel)
     }
 
     fn mpu(&self) -> &cortexm7::mpu::MPU {
@@ -143,9 +140,9 @@ impl<I: InterruptService + 'static> Chip for Imxrt10xx<I> {
     }
 
     fn sleep(&self) {
+        // The CPU sleeps once the handler of the kernel returned.
         let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
         cortexm7::scb::unset_sleepdeep(&cap);
-        cortexm7::support::wfi(&cap);
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

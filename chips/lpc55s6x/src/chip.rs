@@ -6,10 +6,10 @@
 use core::fmt::Write;
 use core::panic;
 
+use cortexm33::CortexM33;
+use cortexm33::CortexMVariant;
 use cortexm33::dma_fence::CortexMDmaFence;
-use cortexm33::{CortexM33, CortexMVariant};
-use kernel::platform::chip::Chip;
-use kernel::platform::chip::InterruptService;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 use crate::Lpc55ImageHeader;
 use crate::clocks::Clock;
@@ -71,20 +71,14 @@ impl<I: InterruptService> Chip for Lpc55s69<'_, I> {
         cortexm33::nvic::enable_all();
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = cortexm33::nvic::next_pending() {
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt {}", interrupt);
-            }
-
-            let n = cortexm33::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm33::nvic::has_pending()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm33::direct::run(kernel)
     }
 
     fn mpu(&self) -> &Self::MPU {
@@ -96,8 +90,7 @@ impl<I: InterruptService> Chip for Lpc55s69<'_, I> {
     }
 
     fn sleep(&self) {
-        let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
-        cortexm33::support::wfi(&cap);
+        // The CPU sleeps once the handler of the kernel returned.
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

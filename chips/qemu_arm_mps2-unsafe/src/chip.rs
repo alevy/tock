@@ -7,7 +7,7 @@
 use core::fmt::Write;
 
 use cortexm::CortexMVariant;
-use kernel::platform::chip::InterruptService;
+use kernel::platform::chip::{InterruptService, KernelEntry};
 
 use crate::addresses;
 
@@ -55,25 +55,18 @@ impl<'a, V: CortexMVariant, I: InterruptService + 'a> kernel::platform::chip::Ch
         &self.userspace_kernel_boundary
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = cortexm::nvic::next_pending() {
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt {}", interrupt);
-            }
-            let n = cortexm::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm::nvic::has_pending()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexv7m::direct::run(kernel)
     }
 
     fn sleep(&self) {
-        cortexm::support::wfi(&kernel::create_capability!(
-            kernel::capabilities::CpuStateControlCapability
-        ));
+        // The CPU sleeps once the handler of the kernel returned.
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

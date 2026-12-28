@@ -310,10 +310,7 @@ pub unsafe fn main() {
             .deactivate_pads();
     }
 
-    let chip = static_init!(
-        Rp2350<Rp2350DefaultPeripherals>,
-        Rp2350::new(peripherals, &peripherals.sio)
-    );
+    let chip = static_init!(Rp2350<Rp2350DefaultPeripherals>, Rp2350::new(peripherals));
     PANIC_RESOURCES.get().map(|resources| {
         resources.chip.put(chip);
     });

@@ -6,8 +6,7 @@
 
 use core::fmt::Write;
 use kernel::hil::gpio::Configure;
-use kernel::platform::chip::Chip;
-use kernel::platform::chip::InterruptService;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 use crate::cpuss_ppu;
 use crate::flashc;
@@ -22,7 +21,8 @@ use crate::ramc_ppu;
 use crate::scb;
 use crate::srss;
 use crate::tcpwm;
-use cortexm33::{CortexM33, CortexMVariant};
+use cortexm33::CortexM33;
+use cortexm33::CortexMVariant;
 
 // Configuration generated in MTB for SWD and Debug UART pins.
 const GPIO_SWDCK_CONFIG: gpio::PreConfig = gpio::PreConfig {
@@ -114,17 +114,6 @@ impl<I: InterruptService> Chip for Psc3<'_, I> {
     type UserspaceKernelBoundary = cortexm33::syscall::SysCall;
     type ThreadIdProvider = cortexm33::thread_id::CortexMThreadIdProvider;
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = cortexm33::nvic::next_pending() {
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt {}", interrupt);
-            }
-            let n = cortexm33::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
-        }
-    }
-
     fn init() {
         icache::sys_init_enable_cache();
         cortexm33::nvic::disable_all();
@@ -132,8 +121,14 @@ impl<I: InterruptService> Chip for Psc3<'_, I> {
         cortexm33::nvic::enable_all();
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm33::nvic::has_pending()
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
+        }
+    }
+
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm33::direct::run(kernel)
     }
 
     fn mpu(&self) -> &Self::MPU {
@@ -145,8 +140,7 @@ impl<I: InterruptService> Chip for Psc3<'_, I> {
     }
 
     fn sleep(&self) {
-        let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
-        cortexm33::support::wfi(&cap);
+        // The CPU sleeps once the handler of the kernel returned.
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

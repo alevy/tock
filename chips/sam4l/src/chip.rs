@@ -7,8 +7,9 @@
 use crate::pm;
 
 use core::fmt::Write;
-use cortexm4::{CortexM4, CortexMVariant};
-use kernel::platform::chip::{Chip, InterruptService};
+use cortexm4::CortexM4;
+use cortexm4::CortexMVariant;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 pub struct Sam4l<I: InterruptService + 'static> {
     mpu: cortexm4::mpu::MPU,
@@ -249,20 +250,14 @@ impl<I: InterruptService + 'static> Chip for Sam4l<I> {
         cortexm4::nvic::enable_all();
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = cortexm4::nvic::next_pending() {
-            match self.interrupt_service.service_interrupt(interrupt) {
-                true => {}
-                false => panic!("unhandled interrupt"),
-            }
-            let n = cortexm4::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm4::nvic::has_pending()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm4::direct::run(kernel)
     }
 
     fn mpu(&self) -> &cortexm4::mpu::MPU {
@@ -274,13 +269,13 @@ impl<I: InterruptService + 'static> Chip for Sam4l<I> {
     }
 
     fn sleep(&self) {
+        // The CPU sleeps once the handler of the kernel returned.
         let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
         if pm::deep_sleep_ready() {
             cortexm4::scb::set_sleepdeep(&cap);
         } else {
             cortexm4::scb::unset_sleepdeep(&cap);
         }
-        cortexm4::support::wfi(&cap);
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

@@ -8,7 +8,8 @@ pub use stm32u5xx::{
     adc, aes, chip, crc, dma, exti, gpio, hash, i2c, pwr, rcc, rtc, spi, tim, usart,
 };
 
-use cortexm33::{CortexM33, CortexMVariant};
+use cortexm33::CortexM33;
+use cortexm33::CortexMVariant;
 
 pub mod rng;
 

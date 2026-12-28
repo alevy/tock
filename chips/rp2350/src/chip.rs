@@ -5,8 +5,7 @@
 //! Chip trait setup.
 
 use core::fmt::Write;
-use kernel::platform::chip::Chip;
-use kernel::platform::chip::InterruptService;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 use crate::clocks::Clocks;
 use crate::gpio::{RPPins, SIO};
@@ -16,7 +15,8 @@ use crate::ticks::Ticks;
 use crate::timer::RPTimer;
 use crate::uart::Uart;
 use crate::xosc::Xosc;
-use cortexm33::{CortexM33, CortexMVariant, interrupt_mask};
+use cortexm33::CortexM33;
+use cortexm33::CortexMVariant;
 
 #[repr(u8)]
 pub enum Processor {
@@ -28,13 +28,10 @@ pub struct Rp2350<'a, I: InterruptService + 'a> {
     mpu: cortexm33::mpu::MPU<8>,
     userspace_kernel_boundary: cortexm33::syscall::SysCall,
     interrupt_service: &'a I,
-    sio: &'a SIO,
-    processor0_interrupt_mask: (u128, u128),
-    processor1_interrupt_mask: (u128, u128),
 }
 
 impl<'a, I: InterruptService> Rp2350<'a, I> {
-    pub fn new(interrupt_service: &'a I, sio: &'a SIO) -> Self {
+    pub fn new(interrupt_service: &'a I) -> Self {
         // SAFETY: All RP2350 chips are Cortex-M33 cores with valid MPU hardware.
         let mpu = unsafe { cortexm33::mpu::new() };
 
@@ -42,9 +39,6 @@ impl<'a, I: InterruptService> Rp2350<'a, I> {
             mpu,
             userspace_kernel_boundary: cortexm33::syscall::SysCall::new(),
             interrupt_service,
-            sio,
-            processor0_interrupt_mask: interrupt_mask!(interrupts::PROC1_IRQ_CTI),
-            processor1_interrupt_mask: interrupt_mask!(interrupts::PROC0_IRQ_CTI),
         }
     }
 }
@@ -68,30 +62,21 @@ impl<I: InterruptService> Chip for Rp2350<'_, I> {
         }
     }
 
-    fn service_pending_interrupts(&self) {
-        let mask = match self.sio.get_processor() {
-            Processor::Processor0 => self.processor0_interrupt_mask,
-            Processor::Processor1 => self.processor1_interrupt_mask,
-        };
-        while let Some(interrupt) = cortexm33::nvic::next_pending_with_mask(mask) {
-            // ignore PROC1_IRQ_CTI as it is intended for processor 1
-            // not able to unset its pending status
-            // probably only processor 1 can unset the pending by reading the fifo
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt {}", interrupt);
-            }
-            let n = cortexm33::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        let mask = match self.sio.get_processor() {
-            Processor::Processor0 => self.processor0_interrupt_mask,
-            Processor::Processor1 => self.processor1_interrupt_mask,
-        };
-        cortexm33::nvic::has_pending_with_mask(mask)
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        // Most drivers don't enable their interrupt in the NVIC.
+        // Nothing handles the cross-trigger interrupts, and one of the two is for
+        // the other processor.
+        cortexm33::nvic::enable_all_except(
+            1 << interrupts::PROC0_IRQ_CTI | 1 << interrupts::PROC1_IRQ_CTI,
+        );
+
+        cortexm33::direct::run(kernel)
     }
 
     fn mpu(&self) -> &Self::MPU {
@@ -103,8 +88,7 @@ impl<I: InterruptService> Chip for Rp2350<'_, I> {
     }
 
     fn sleep(&self) {
-        let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
-        cortexm33::support::wfi(&cap);
+        // The CPU sleeps once the handler of the kernel returned.
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

@@ -16,8 +16,6 @@
 //! Radiolib takes a similar approach in their stm32wle5xx port:
 //! <https://github.com/jgromes/RadioLib/issues/588>.
 
-use core::cell::Cell;
-
 use kernel::{
     hil::gpio::{Configure, Input, Interrupt, Output},
     utilities::cells::OptionalCell,
@@ -66,28 +64,33 @@ impl VirtualGpio<'_> for NSS {
 /// Interrupt line for the Sub-GHz radio.
 pub struct SubGhzRadioInterrupt<'a> {
     client: OptionalCell<&'a dyn kernel::hil::gpio::Client>,
-    interrupt_disabled: Cell<bool>,
 }
 
 impl SubGhzRadioInterrupt<'_> {
     pub fn new() -> Self {
         SubGhzRadioInterrupt {
             client: OptionalCell::empty(),
-            interrupt_disabled: Cell::new(false),
         }
     }
 
     pub fn handle_interrupt(&self) {
-        if self.interrupt_disabled.get() {
-            return;
-        }
-
         // notify client
         self.client.map(|client| {
             client.fired();
         });
 
+        // The radio keeps asserting the interrupt until the client clears it
+        // using SPI, which only completes after this returns.
         self.disable_interrupts();
+    }
+
+    /// Whether the radio currently asserts its interrupt.
+    fn is_asserted() -> bool {
+        // The NVIC remembers an interrupt that is no longer asserted. Clearing
+        // it has no effect if the interrupt is still asserted.
+        cortexm4::nvic::Nvic::new(crate::nvic::RADIO_IRQ).clear_pending();
+        cortexm4::nvic::next_pending_with_mask((u128::MAX, !(1 << crate::nvic::RADIO_IRQ)))
+            .is_some()
     }
 }
 
@@ -95,11 +98,10 @@ impl<'a> VirtualGpio<'a> for SubGhzRadioInterrupt<'a> {
     fn read(&self) -> bool {
         // The Sub-Ghz radio interrupt is level triggered
         // and cannot be cleared except by issuing a subghzspi
-        // command to the subghz radio. Because of this, we mask
+        // command to the subghz radio. Because of this, we disable
         // the interrupt in the interrupt handler and perform the
         // check here to see if any other interrupts are pending.
-        cortexm4::nvic::next_pending_with_mask((u128::MAX, !(1 << crate::nvic::RADIO_IRQ)))
-            .is_some_and(|_| true)
+        Self::is_asserted()
     }
     fn write(&self, _val: u32) {
         // Read-only, write does nothing.
@@ -110,11 +112,15 @@ impl<'a> VirtualGpio<'a> for SubGhzRadioInterrupt<'a> {
     }
 
     fn disable_interrupts(&self) {
-        self.interrupt_disabled.set(true);
+        cortexm4::nvic::Nvic::new(crate::nvic::RADIO_IRQ).disable();
     }
 
     fn enable_interrupts(&self) {
-        self.interrupt_disabled.set(false);
+        let interrupt = cortexm4::nvic::Nvic::new(crate::nvic::RADIO_IRQ);
+        // Forget an interrupt that was already dealt with. This has no effect if
+        // the interrupt is still asserted.
+        interrupt.clear_pending();
+        interrupt.enable();
     }
 }
 
@@ -184,8 +190,7 @@ impl<'a> Interrupt<'a> for SubGhzRadioVirtualGpio<'a> {
     }
 
     fn is_pending(&self) -> bool {
-        cortexm4::nvic::next_pending_with_mask((u128::MAX, !(1 << crate::nvic::RADIO_IRQ)))
-            .is_some_and(|_| true)
+        SubGhzRadioInterrupt::is_asserted()
     }
 
     fn set_client(&self, client: &'a dyn kernel::hil::gpio::Client) {

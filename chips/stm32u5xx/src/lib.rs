@@ -24,7 +24,8 @@ pub mod spi;
 pub mod tim;
 pub mod usart;
 
-use cortexm33::{CortexM33, CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
+use cortexm33::CortexM33;
+use cortexm33::{CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
 
 extern "C" {
     // _estack is the initial stack pointer (defined in the linker script).
@@ -51,6 +52,6 @@ pub static BASE_VECTORS: [unsafe extern "C" fn(); 16] = [
     CortexM33::SVC_HANDLER,        // 0x2C: SVCall
     unhandled_interrupt,           // 0x30: Debug monitor
     unhandled_interrupt,           // 0x34: Reserved
-    unhandled_interrupt,           // 0x38: PendSV
+    CortexM33::PENDSV_HANDLER,     // 0x38: PendSV
     CortexM33::SYSTICK_HANDLER,    // 0x3C: SysTick
 ];
