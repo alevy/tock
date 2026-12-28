@@ -96,6 +96,15 @@ pub trait SchedulerTimer {
     /// function should be a no-op implementation.
     fn arm(&self);
 
+    /// Stop counting until the next call to `arm()`, if the timer supports that.
+    ///
+    /// The kernel uses this to not charge a process for time spent on interrupts.
+    /// Otherwise, the process is charged.
+    ///
+    /// Don't implement this if the time only advances when an interrupt is serviced,
+    /// such as when counting ticks. The timeslice would then never expire.
+    fn pause(&self) {}
+
     /// Disarm the SchedulerTimer timer indicating an interrupt is no longer
     /// required.
     ///

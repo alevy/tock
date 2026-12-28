@@ -1449,6 +1449,9 @@ impl<KR: KernelResources<C>, C: Chip, const NUM_PROCS: u8> KernelEntry
     for RunningKernel<'_, KR, C, NUM_PROCS>
 {
     unsafe fn interrupt(&self, interrupt: Option<u32>) {
+        // Do not charge the process for the time spent on this interrupt.
+        self.resources.scheduler_timer().pause();
+
         // Only an interrupt ends sleeping.
         if self.kernel.asleep.replace(false) {
             self.resources.watchdog().resume();
