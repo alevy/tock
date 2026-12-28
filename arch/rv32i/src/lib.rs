@@ -13,6 +13,7 @@ pub mod machine_timer;
 pub use riscv::PermissionMode;
 pub use riscv::clic;
 pub use riscv::csr;
+pub use riscv::direct;
 pub use riscv::dma_fence;
 pub use riscv::initialize_ram_jump_to_main;
 pub use riscv::interrupt_controller;

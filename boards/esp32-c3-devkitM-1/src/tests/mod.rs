@@ -10,14 +10,14 @@ use kernel::debug;
 
 fn run_kernel_op(loops: usize) {
     unsafe {
+        let chip = PANIC_RESOURCES.get().and_then(|pr| pr.chip.get()).unwrap();
+
         for _i in 0..loops {
-            BOARD.unwrap().kernel_loop_operation(
-                PLATFORM.unwrap(),
-                PANIC_RESOURCES.get().and_then(|pr| pr.chip.get()).unwrap(),
-                None::<&kernel::ipc::IPC<0>>,
-                true,
-                MAIN_CAP.unwrap(),
-            );
+            // Interrupts remain masked, as the kernel isn't running.
+            chip.poll_interrupts();
+            BOARD
+                .unwrap()
+                .execute_kernel_work(PLATFORM.unwrap(), MAIN_CAP.unwrap());
         }
     }
 }

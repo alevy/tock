@@ -6,11 +6,13 @@
 
 use core::fmt::Write;
 
-use kernel::platform::chip::{Chip, InterruptService};
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 use kernel::utilities::StaticRef;
 use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
 
 use rv32i::csr::{self, CSR, mcause, mtvec::mtvec};
+use rv32i::direct::trap_handler_vectored;
+use rv32i::interrupt_controller::InterruptController;
 use rv32i::pmp::{PMPUserMPU, simple::SimplePMP};
 use rv32i::syscall::SysCall;
 
@@ -64,14 +66,23 @@ const USER_MPU_REGIONS: usize = USER_PMP_ENTRIES / 2;
 
 /// Size of the vector table at `mtvec`.
 ///
-/// See [`start_trap_vectored`]. We set up one jump per trap, 32 different
+/// See [`trap_handler_vectored`]. We set up one jump per trap, 32 different
 /// traps in total, all non-compressed RISC-V instructions that are 4 byte long.
 ///
 /// We use this value to work around a CPU bug in the ESP32-C3, to allow apps to
 /// execute the trap vector. We don't give execute permissions to the rest of
 /// kernel text, and the trap vector itself just contains jumps to a single
 /// unified handler, so this should be OK.
-const TRAP_VECTOR_TABLE_LEN: usize = 32 * 4;
+const TRAP_VECTOR_TABLE_LEN: usize = rv32i::direct::VECTOR_TABLE_LEN;
+
+/// Set the vector table that the last two PMP entries allow processes to execute.
+///
+/// See [`USER_PMP_ENTRIES`]. This must be the one that `mtvec` points to.
+fn set_user_accessible_vector_table(address: usize) {
+    let (bottom, top) = (USER_PMP_ENTRIES, USER_PMP_ENTRIES + 1);
+    CSR.pmpaddr_set(bottom, address >> 2);
+    CSR.pmpaddr_set(top, (address + TRAP_VECTOR_TABLE_LEN) >> 2);
+}
 
 pub struct Esp32C3<'a, I: InterruptService + 'a> {
     userspace_kernel_boundary: SysCall,
@@ -151,10 +162,7 @@ impl<'a, I: InterruptService + 'a> Esp32C3<'a, I> {
         // otherwise it just faults. See the comment on [`USER_PMP_ENTRIES`].
         // This dedicates the last two regions (which aren't accessible through
         // `SimplePMP`) to that purpose.
-        let mtvec_addr = start_trap_vectored as extern "C" fn() -> ! as usize;
-        let (bottom, top) = (USER_PMP_ENTRIES, USER_PMP_ENTRIES + 1);
-        CSR.pmpaddr_set(bottom, mtvec_addr >> 2);
-        CSR.pmpaddr_set(top, (mtvec_addr + TRAP_VECTOR_TABLE_LEN) >> 2);
+        set_user_accessible_vector_table(trap_handler_vectored::<Intc> as *const () as usize);
 
         // Configure the last two entries' pmpcfg. Second to last will remain
         // off, as the start address of a TOR region.
@@ -206,6 +214,23 @@ impl<'a, I: InterruptService + 'a> Esp32C3<'a, I> {
         // Intc driver).
         self.with_interrupts_disabled(|| self.intc.enable_all());
     }
+
+    /// Service all pending interrupts, without unmasking them.
+    ///
+    /// This is for tests that a board runs before it calls [`Chip::run()`],
+    /// while interrupts are still masked.
+    pub fn poll_interrupts(&self) {
+        while let Some(interrupt) = self.intc.next_pending() {
+            self.service_interrupt(interrupt);
+        }
+    }
+}
+
+impl InterruptController for Intc {
+    // The CPU doesn't have the `mip` and `mie` CSRs.
+    fn pending_interrupt() -> Option<u32> {
+        Intc::new(INTC_BASE).next_pending()
+    }
 }
 
 impl<'a, I: InterruptService + 'a> Chip for Esp32C3<'a, I> {
@@ -215,56 +240,29 @@ impl<'a, I: InterruptService + 'a> Chip for Esp32C3<'a, I> {
 
     fn init() {}
 
-    /// Service interrupts marked as pending in the interrupt controller.
-    ///
-    /// This function checks the interrupt controller for any pending
-    /// interrupts, and then invokes the registered [`InterruptService`] to
-    /// handle them.
-    ///
-    /// Because of quirkiness of the ESP32-C3's interrupt controller, this
-    /// disables CPU interrupt delivery (clearing `mstatus::MIE`). Before this
-    /// function returns, it unconditionally enables interrupts by setting
-    /// `mstatus::MIE`, regardless of the status of this bit prior to function
-    /// entry.
-    fn service_pending_interrupts(&self) {
-        // As per the ESP32-C3 reference manual, performing any operations on
-        // the interrupt controller register may cause it to go into a
-        // "transient" state where its effects on the CPU's MIP interrupt line
-        // become unpredictable. It is advised that we disable CPU traps on the
-        // interrupt line being asserted by setting MIE = 0, and run a fence
-        // instruction after every `intc` register write (which we do in the
-        // Intc driver), before re-enabling interrupts (which we do at the
-        // bottom of this function). Even though [`start_trap_from_rust`] and
-        // [`disable_interrupt_trap_handler`] both disable `MIE`, we must still
-        // do this because we can enter this function multiple times without
-        // receiving an interrupt and enable `MIE` below.
-        CSR.mstatus.modify(csr::mstatus::mstatus::mie::CLEAR);
+    // As per the ESP32-C3 reference manual, performing any operations on the
+    // interrupt controller register may cause it to go into a "transient" state
+    // where its effects on the CPU's MIP interrupt line become unpredictable. It
+    // is advised that we disable CPU traps on the interrupt line being asserted
+    // by setting `mstatus::MIE = 0`, and run a fence instruction after every
+    // `intc` register write (which we do in the Intc driver). `MIE` is always
+    // clear when this function is called: the kernel executes with interrupts
+    // masked, and the first interrupt before `Chip::run()` masks them too.
+    fn service_interrupt(&self, interrupt: u32) {
+        // Clear the pending interrupt flag for this IRQ, to catch any new
+        // edge-triggered ones being raised while handling this one. This is
+        // a no-op for level-triggered interrupts, which need to be cleared
+        // by the implementation of [`I::service_interrupt`].
+        self.intc.clear_interrupt(interrupt);
 
-        while let Some(pending_interrupt) = self.intc.next_pending() {
-            // Clear the pending interrupt flag for this IRQ, to catch any new
-            // edge-triggered ones being raised while handling this one. This is
-            // a no-op for level-triggered interrupts, which need to be cleared
-            // by the implementation of [`I::service_interrupt`].
-            self.intc.clear_interrupt(pending_interrupt);
-
-            // Run the handler for this particular IRQ source:
-            if !self
-                .pic_interrupt_service
-                .service_interrupt(pending_interrupt)
-            {
-                panic!("Unhandled interrupt at IRQ {pending_interrupt}");
-            }
+        // Run the handler for this particular IRQ source:
+        if !self.pic_interrupt_service.service_interrupt(interrupt) {
+            panic!("Unhandled interrupt at IRQ {interrupt}");
         }
-
-        // [`start_trap_rust`] and [`disable_interrupt_trap_handler`] both clear
-        // `MIE` when receiving an interrupt. Now that we've handled all of
-        // them, we re-enable CPU interrupts, which ensures that the kernel gets
-        // woken from, e.g., `wfi` on a new pending interrupt.
-        CSR.mstatus.modify(csr::mstatus::mstatus::mie::SET);
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        self.intc.next_pending().is_some()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        rv32i::direct::run::<Intc>(kernel)
     }
 
     fn mpu(&self) -> &Self::MPU {
@@ -360,8 +358,8 @@ fn handle_exception(exception: mcause::Exception) {
 
 /// Trap handler for board/chip specific code.
 ///
-/// This gets called when an interrupt occurs while the chip is
-/// in kernel mode.
+/// This gets called when an interrupt occurs before [`Chip::run()`], or when the
+/// kernel faults.
 ///
 /// # Safety
 ///
@@ -383,27 +381,10 @@ fn handle_exception(exception: mcause::Exception) {
 pub unsafe extern "C" fn start_trap_rust() {
     match mcause::Trap::from(CSR.mcause.extract()) {
         mcause::Trap::Interrupt(_) => {
-            // We don't handle interrupts synchronously here, and instead just
-            // clear the `MPIE` flag, which upon trap return will clear the
-            // `MIE` flag, allowing the kernel to continue executing.
-            //
-            // We were already in kernel mode, and the kernel's loop will
-            // eventually get to calling [`Chip::service_pending_interrupts`],
-            // which will then actually service the interrupt that caused this
-            // code to run (and potentially others that have been raised in the
-            // meantime), and raising more traps due to interrupts along the way
-            // isn't useful work. [`Chip::service_pending_interrupts`] will
-            // re-enable `MIE`, to make us aware of the next interrupt.
-            //
-            // Deferring interrupts here has another useful benefit: if we were
-            // to mask the actual `intc` interrupt line here instead, it's
-            // possible for an interrupt to be triggered _after_ the last kernel
-            // loop interrupt check before switching to a process. The process
-            // can then run until its timeslice expires, because `MIP` (machine
-            // interrupt pending) would be de-asserted (possibly delaying the
-            // interrupt for a long while). Clearing `MIE` instead has the
-            // benefit of `switch_to_process` re-enabling MIE, which causes an
-            // immediate return to the kernel.
+            // Mask interrupts, so that this one remains pending until
+            // [`Chip::run()`], or until something calls
+            // [`Esp32C3::poll_interrupts()`]. The trap handler restores `MIE`
+            // from this flag when it returns.
             CSR.mstatus.modify(csr::mstatus::mstatus::mpie::CLEAR);
         }
         mcause::Trap::Exception(exception) => {
@@ -412,147 +393,13 @@ pub unsafe extern "C" fn start_trap_rust() {
     }
 }
 
-/// Function that gets called if an interrupt occurs while an app was running.
-///
-/// # Safety
-///
-/// This function must only be called in a trap context, when a trap has
-/// occurred while the CPU was executing application code, once per such trap.
-/// It is exported under a well-known symbol name such that the [`rv32i`]
-/// crate's generic trap handling code can invoke it.
-///
-/// ## `export_name`
-///
-/// `export_name` allows us to choose a custom name for this symbol which could
-/// collide with another symbol with the same name. We reference its name
-/// `_disable_interrupt_trap_rust_from_app` in the [`rv32i`] crate's generic trap
-/// handler, such that it can invoke it. We must ensure that this is the only
-/// definition of this symbol per build, which we ensure by only allowing one
-/// top-level chip crate being included per board build.
-///
-/// Note: this requires a global/uniqueness guarantee.
-/// See <https://github.com/tock/tock/issues/5250>.
-#[unsafe(export_name = "_disable_interrupt_trap_rust_from_app")]
-pub unsafe extern "C" fn disable_interrupt_trap_handler(mcause_val: u32) {
-    match mcause::Trap::from(mcause_val as usize) {
-        mcause::Trap::Interrupt(_) => {
-            // We don't handle interrupts synchronously here, and instead just
-            // clear the `MPIE` flag (which will clear `MIE` upon trap return).
-            // This handler we're running now is specific to switches coming
-            // from an application context, and we only rely on the side-effect
-            // of it causing a switch to machine mode. The kernel loop will
-            // eventually handle these pending interrupts through
-            // [`Chip::service_pending_interrupts`], which will re-enable `MIE`.
-            CSR.mstatus.modify(csr::mstatus::mstatus::mpie::CLEAR);
-        }
-        _ => {
-            panic!("unexpected non-interrupt\n");
-        }
-    }
-}
-
 /// The ESP32C3 should support non-vectored and vectored interrupts, but
 /// vectored interrupts seem more reliable so let's use that.
 pub unsafe fn configure_trap_handler() {
     CSR.mtvec.write(
-        mtvec::trap_addr.val(start_trap_vectored as extern "C" fn() -> ! as usize >> 2)
+        mtvec::trap_addr.val(trap_handler_vectored::<Intc> as *const () as usize >> 2)
             + mtvec::mode::Vectored,
     )
-}
-
-// Mock implementation for crate tests that does not include the section
-// specifier, as the test will not use our linker script, and the host
-// compilation environment may not allow the section name.
-#[cfg(not(all(target_arch = "riscv32", target_os = "none")))]
-pub extern "C" fn start_trap_vectored() -> ! {
-    use core::hint::unreachable_unchecked;
-    unsafe {
-        unreachable_unchecked();
-    }
-}
-
-/// Vectored trap handler for the ESP32-C3.
-///
-/// This chip only supports configuring `mtvec` with a vectored trap handler.
-/// This conflicts with Tock's expectations that all traps are handled through a
-/// single trap entry point. We bridge the gap with this "function", which is
-/// simply 32 non-compressed jump instructions to Tock's actual trap entry
-/// point.
-///
-/// # Safety
-///
-/// ## `naked`
-///
-/// This is a `naked fn` that does not follow its advertised C ABI and must not
-/// be called directly. It must only be used to configure the `mtvec` CSR,
-/// allowing the hardware to jump to any of the 32 jump instructions in this
-/// assembly.
-///
-/// ## `link_section`
-///
-/// This function's start address must be aligned to a 256 byte boundary. It
-/// gets placed into the `.riscv.trap_vectored` link section. Callers must
-/// ensure that no other content is placed into this section (such that this
-/// function is located at the start of that section), and that the linker
-/// places the start address of this function onto a 256 byte boundary.
-#[cfg(all(target_arch = "riscv32", target_os = "none"))]
-// Only apply the `link_section` attribute when actually targeting bare-metal
-// RISC-V (`target_os = "none"`). Non-bare-metal object formats (Mach-O, PE,
-// ...) reject a bare section name like this, yielding errors such as:
-// `mach-o section specifier requires a segment and section separated by a
-// comma`.
-#[cfg_attr(
-    all(target_arch = "riscv32", target_os = "none"),
-    unsafe(link_section = ".riscv.trap_vectored")
-)]
-#[unsafe(naked)]
-pub extern "C" fn start_trap_vectored() -> ! {
-    use core::arch::naked_asm;
-    // Below are 32 (non-compressed) jumps to cover the entire possible
-    // range of vectored traps. `norvc` keeps the assembler from emitting
-    // compressed jumps, and `norelax` keeps the linker from relaxing them into
-    // compressed jumps.
-    naked_asm!(
-        "
-      .option push
-      .option norvc
-      .option norelax
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-        j {start_trap}
-      .option pop
-        ",
-        start_trap = sym rv32i::start_trap,
-    );
 }
 
 /// Array used to track the "trap handler active" state per hart.

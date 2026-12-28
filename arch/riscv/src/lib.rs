@@ -12,6 +12,7 @@ use tock_registers_v0::interfaces::Readable;
 
 pub mod clic;
 pub mod csr;
+pub mod direct;
 pub mod dma_fence;
 pub mod interrupt_controller;
 pub mod pmp;
@@ -105,8 +106,8 @@ pub unsafe extern "C" fn initialize_ram_jump_to_main() {
     // Set s0 (the frame pointer) to the start of the stack.
     add  s0, sp, zero           // s0 = sp
 
-    // Initialize mscratch to 0 so that we know that we are currently
-    // in the kernel. This is used for the check in the trap handler.
+    // Initialize mscratch to 0, which the trap handlers rely on while the
+    // kernel executes.
     csrw 0x340, zero            // CSR=0x340=mscratch
 
     // INITIALIZE MEMORY
@@ -170,66 +171,19 @@ pub enum PermissionMode {
     Machine = 0x3,
 }
 
-/// This is the trap handler function. This code is called on all traps,
-/// including interrupts, exceptions, and system calls from applications.
+/// This is the trap handler for traps which occur while the kernel executes.
 ///
-/// Tock uses only the single trap handler, and does not use any vectored
-/// interrupts or other exception handling. The trap handler has to
-/// determine why the trap handler was called, and respond
-/// accordingly. Generally, there are two reasons the trap handler gets
-/// called: an interrupt occurred or an application called a syscall.
+/// [`direct::trap_handler`] is called on all traps, and leaves those to this one. They
+/// are interrupts and exceptions before [`direct::run()`], and faults of the kernel
+/// after it.
 ///
-/// In the case of an interrupt while the kernel was executing we only need
-/// to save the kernel registers and then run whatever interrupt handling
-/// code we need to. If the trap happens while an application was executing,
-/// we have to save the application state and then resume the `switch_to()`
-/// function to correctly return back to the kernel.
+/// This saves the kernel registers, and then calls the chip's
+/// `start_trap_rust_from_kernel`. The chip should panic if this was an exception.
+/// If it was an interrupt, the chip should mask interrupts, so that it remains
+/// pending until [`direct::run()`].
 ///
-/// We implement this distinction through a branch on the value of the
-/// `mscratch` CSR. If, at the time the trap was taken, it contains `0`, we
-/// assume that the hart is currently executing kernel code.
-///
-/// If it contains any other value, we interpret it to be a memory address
-/// pointing to a particular data structure (`custom_trap_handler`):
-///
-/// ```text
-/// custom_trap_handler: [usize; 2];
-///
-/// mscratch = &custom_trap_handler;
-/// ```
-///
-/// or in memory:
-///
-/// ```text
-/// mscratch
-///  \->|--------------------------------------------------------------|
-///     | scratch word, overwritten with s1 register contents          |
-///     |--------------------------------------------------------------|
-///     | trap handler address, continue trap handler execution here   |
-///     |--------------------------------------------------------------|
-/// ```
-///
-/// Thus, process implementations can define their own strategy for how
-/// traps should be handled when they occur during process execution. This
-/// global trap handler behavior is well defined. It will:
-///
-/// 1. atomically swap s0 and the mscratch CSR,
-///
-/// 2. execute the default kernel trap handler if s0 now contains `0` (meaning
-///    that the mscratch CSR contained `0` before entering this trap handler),
-///
-/// 3. otherwise, save s1 to `0*(XLEN/8)(s0)`, and finally
-///
-/// 4. load the address at `1*(XLEN/8)(s0)` into s1, and jump to it.
-///
-/// No registers other than s0, s1 and the mscratch CSR are to be clobbered
-/// before continuing execution at the address loaded into the mscratch CSR
-/// or the _start_kernel_trap kernel trap handler.  Execution with these
-/// second-stage trap handlers must continue in the same trap handler
-/// context as originally invoked by the trap (e.g., the global trap handler
-/// will not execute an mret instruction). It will not modify CSRs that
-/// contain information on the trap source or the system state prior to
-/// entering the trap handler.
+/// `mscratch` must be zero when a trap occurs. This uses it to save a register,
+/// and sets it to zero again.
 ///
 /// Before a trap handler executes any Rust code, or code that can
 /// transititively call any Rust code, it must indicate that a trap handler is
@@ -240,38 +194,8 @@ pub enum PermissionMode {
 /// determine the running thread ID, taking trap handlers into account as a
 /// separate thread.
 ///
-/// We deliberately clobber callee-saved instead of caller-saved registers,
-/// as this makes it easier to call other functions as part of the trap
-/// handler (for example to to disable interrupts from within Rust
-/// code). This global trap handler saves the previous values of these
-/// clobbered registers ensuring that they can be restored later.  It places
-/// new values into these clobbered registers (such as the previous `s0`
-/// register contents) that are required to be retained for correctly
-/// returning from the trap handler, and as such need to be saved across
-/// C-ABI function calls. Loading them into saved registers avoids the need
-/// to manually save them across such calls.
-///
-/// When a custom trap handler stack is registered in `mscratch`, the custom
-/// handler is responsible for restoring the kernel trap handler (by setting
-/// mscratch=0) before returning to kernel execution from the trap handler
-/// context.
-///
-/// If a board or chip must, for whichever reason, use a different global
-/// trap handler, it should abide to the above contract and emulate its
-/// behavior for all traps and interrupts that are required to be handled by
-/// the respective kernel or other trap handler as registered in mscratch.
-///
-/// For instance, a chip that does not support non-vectored trap handlers
-/// can register a vectored trap handler that routes each trap source to
-/// this global trap handler.
-///
-/// Alternatively, a board can be allowed to ignore certain traps or
-/// interrupts, some or all of the time, provided they are not vital to
-/// Tock's execution. These boards may choose to register an alternative
-/// handler for some or all trap sources. When this alternative handler is
-/// invoked, it may, for instance, choose to ignore a certain trap, access
-/// global state (subject to synchronization), etc. It must still abide to
-/// the contract as stated above.
+/// A chip that does not support non-vectored trap handlers can use
+/// [`direct::trap_handler_vectored`].
 #[cfg(riscv_bare_metal)]
 // Only apply the `link_section` attribute when actually targeting bare-metal
 // RISC-V. Host builds (e.g. tests, clippy on macOS, Windows, Linux, ...) use
@@ -291,33 +215,13 @@ pub extern "C" fn start_trap() -> ! {
     naked_asm!(
         xlen_macros!(),
         "
-    // This is the global trap handler. By default, Tock expects this
-    // trap handler to be registered at all times, and that all traps
-    // and interrupts occurring in all modes of execution (M-, S-, and
-    // U-mode) will cause this trap handler to be executed.
-    //
-    // For documentation of its behavior, and how process
-    // implementations can hook their own trap handler code, see the
-    // comment on the `start_trap` function.
+    // For documentation of this trap handler, see the comment on the
+    // `start_trap` function.
 
-    // Atomically swap s0 and mscratch. This puts `&custom_trap_handler`
-    // in s0.
-    csrrw s0, mscratch, s0        // s0 = mscratch; mscratch = s0
+    // Save s0 to mscratch.
+    csrw  mscratch, s0            // mscratch = s0
 
-    // If mscratch contained 0, invoke the kernel trap handler.
-    beq   s0, x0, 100f            // if s0==x0: goto 100
-
-    // Else, save the current value of s1 to `custom_trap_handler[0]`,
-    // load `custom_trap_handler[1]` into s1 and jump to it (invoking
-    // a custom trap handler).
-    sx    s1, 0*({XLEN}/8)(s0)    // custom_trap_handler[0] = s1
-    lx    s1, 1*({XLEN}/8)(s0)    // s1 = custom_trap_handler[1]
-    jr    s1                      // goto s1
-
-  100: // _start_kernel_trap
-
-    // The global trap handler has swapped s0 into mscratch. We can thus
-    // freely clobber s0 without losing any information.
+    // We can now freely clobber s0 without losing any information.
     //
     // Since we want to use the stack to save kernel registers, we
     // first need to make sure that the trap wasn't the result of a
@@ -340,9 +244,9 @@ pub extern "C" fn start_trap() -> ! {
     // top of the original stack.
     la sp, {estack}               // sp = _estack
 
-200: // _start_kernel_trap_continue
+200: // _start_trap_continue
 
-    // Restore s0. We reset mscratch to 0 (kernel trap handler mode)
+    // Restore s0, and reset mscratch to 0.
     csrrw s0, mscratch, zero      // s0 = mscratch; mscratch = 0
 
     // Make room for the caller saved registers we need to restore after running
@@ -422,6 +326,9 @@ pub extern "C" fn start_trap() -> ! {
     // mepc and execution proceeds from there. Since we did not modify
     // mepc we will return to where the exception occurred.
     mret
+
+    // What follows in this section may rely on the alignment of its start.
+    .balign 64
         ",
         estack = sym _estack,
         sstack = sym _sstack,

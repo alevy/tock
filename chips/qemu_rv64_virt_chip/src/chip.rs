@@ -9,11 +9,11 @@ use core::ptr::addr_of;
 
 use kernel::debug;
 use kernel::hil::time::Freq10MHz;
-use kernel::platform::chip::{Chip, InterruptService};
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
-use tock_registers_v0::interfaces::{ReadWriteable, Readable};
+use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
 
-use rv64i::csr::{CSR, mcause, mie::mie, mip::mip};
+use rv64i::csr::{CSR, mcause, mie::mie, mstatus::mstatus};
 
 use crate::plic::PLIC;
 use sifive::plic::Plic;
@@ -95,18 +95,12 @@ impl<'a, I: InterruptService + 'a> QemuRv64VirtChip<'a, I> {
         self.plic.clear_all_pending();
         self.plic.enable_all();
     }
-
-    unsafe fn handle_plic_interrupts(&self) {
-        while let Some(interrupt) = self.plic.get_saved_interrupts() {
-            if !self.plic_interrupt_service.service_interrupt(interrupt) {
-                debug!("Pidx {}", interrupt);
-            }
-            self.with_interrupts_disabled(|| {
-                self.plic.complete(interrupt);
-            });
-        }
-    }
 }
+
+/// Exception code of the machine timer interrupt.
+const MACHINE_TIMER: u32 = 7;
+/// Exception code of the machine external interrupt, which is that of the PLIC.
+const MACHINE_EXTERNAL: u32 = 11;
 
 impl<'a, I: InterruptService + 'a> Chip for QemuRv64VirtChip<'a, I> {
     type MPU = QemuRv64VirtPMP;
@@ -123,41 +117,27 @@ impl<'a, I: InterruptService + 'a> Chip for QemuRv64VirtChip<'a, I> {
         &self.userspace_kernel_boundary
     }
 
-    fn service_pending_interrupts(&self) {
-        loop {
-            let mip = CSR.mip.extract();
-
-            if mip.is_set(mip::mtimer) {
-                self.timer.handle_interrupt();
-            }
-            if self.plic.get_saved_interrupts().is_some() {
-                unsafe {
-                    self.handle_plic_interrupts();
+    fn service_interrupt(&self, interrupt: u32) {
+        match interrupt {
+            MACHINE_TIMER => self.timer.handle_interrupt(),
+            MACHINE_EXTERNAL => {
+                // Claiming the interrupt also clears that it is pending. The PLIC
+                // doesn't signal it again until it is completed.
+                if let Some(interrupt) = self.plic.next_pending() {
+                    if !self.plic_interrupt_service.service_interrupt(interrupt) {
+                        debug!("Pidx {}", interrupt);
+                    }
+                    self.plic.complete(interrupt);
                 }
             }
-
-            if !mip.any_matching_bits_set(mip::mtimer::SET)
-                && self.plic.get_saved_interrupts().is_none()
-            {
-                break;
-            }
+            _ => debug!("unexpected interrupt {}", interrupt),
         }
-
-        // Re-enable all MIE interrupts that we care about. Since we looped
-        // until we handled them all, we can re-enable all of them.
-        CSR.mie.modify(mie::mext::SET + mie::mtimer::SET);
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        // First check if the global machine timer interrupt is set.
-        // We would also need to check for additional global interrupt bits
-        // if there were to be used for anything in the future.
-        if CSR.mip.is_set(mip::mtimer) {
-            return true;
-        }
-
-        // Then we can check the PLIC.
-        self.plic.get_saved_interrupts().is_some()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        CSR.mie
+            .write(mie::mext::SET + mie::mtimer::SET + mie::msoft::CLEAR);
+        rv64i::direct::run::<rv64i::interrupt_controller::Clint>(kernel)
     }
 
     fn sleep(&self) {
@@ -203,60 +183,18 @@ fn handle_exception(exception: mcause::Exception) {
     }
 }
 
-unsafe fn handle_interrupt(intr: mcause::Interrupt) {
-    match intr {
-        mcause::Interrupt::UserSoft
-        | mcause::Interrupt::UserTimer
-        | mcause::Interrupt::UserExternal => {
-            panic!("unexpected user-mode interrupt");
-        }
-        mcause::Interrupt::SupervisorExternal
-        | mcause::Interrupt::SupervisorTimer
-        | mcause::Interrupt::SupervisorSoft => {
-            panic!("unexpected supervisor-mode interrupt");
-        }
-
-        mcause::Interrupt::MachineSoft => {
-            CSR.mie.modify(mie::msoft::CLEAR);
-        }
-        mcause::Interrupt::MachineTimer => {
-            CSR.mie.modify(mie::mtimer::CLEAR);
-        }
-        mcause::Interrupt::MachineExternal => {
-            // We received an interrupt, disable interrupts while we handle them
-            CSR.mie.modify(mie::mext::CLEAR);
-
-            // Claim the interrupt, unwrap() as we know an interrupt exists
-            // Once claimed this interrupt won't fire until it's completed
-            // NOTE: The interrupt is no longer pending in the PLIC
-            loop {
-                let interrupt = (*addr_of!(PLIC)).next_pending();
-
-                match interrupt {
-                    Some(irq) => {
-                        // Safe as interrupts are disabled
-                        (*addr_of!(PLIC)).save_interrupt(irq);
-                    }
-                    None => {
-                        // Enable generic interrupts
-                        CSR.mie.modify(mie::mext::SET);
-
-                        break;
-                    }
-                }
-            }
-        }
-
-        mcause::Interrupt::Unknown(_) => {
-            panic!("interrupt of unknown cause");
-        }
-    }
+/// Handle an interrupt that occurs before `Chip::run()`.
+///
+/// This masks interrupts, so that they remain pending until then.
+fn handle_interrupt(_interrupt: mcause::Interrupt) {
+    // The trap handler restores `mie` from this when it returns.
+    CSR.mstatus.modify(mstatus::mpie::CLEAR);
 }
 
 /// Trap handler for board/chip specific code.
 ///
 /// For the qemu-system-riscv32 virt machine this gets called when an
-/// interrupt occurs while the chip is in kernel mode.
+/// interrupt occurs before `Chip::run()`, or when the kernel faults.
 #[export_name = "start_trap_rust_from_kernel"]
 pub unsafe extern "C" fn start_trap_rust() {
     match mcause::Trap::from(CSR.mcause.extract()) {
@@ -265,22 +203,6 @@ pub unsafe extern "C" fn start_trap_rust() {
         }
         mcause::Trap::Exception(exception) => {
             handle_exception(exception);
-        }
-    }
-}
-
-/// Function that gets called if an interrupt occurs while an app was running.
-///
-/// mcause is passed in, and this function should correctly handle disabling the
-/// interrupt that fired so that it does not trigger again.
-#[export_name = "_disable_interrupt_trap_rust_from_app"]
-pub unsafe extern "C" fn disable_interrupt_trap_handler(mcause_val: u64) {
-    match mcause::Trap::from(mcause_val as usize) {
-        mcause::Trap::Interrupt(interrupt) => {
-            handle_interrupt(interrupt);
-        }
-        _ => {
-            panic!("unexpected non-interrupt\n");
         }
     }
 }

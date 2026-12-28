@@ -107,8 +107,8 @@ impl AonTimer {
     fn set_wdog_thresh(&self) {
         let regs = self.registers;
         // Watchdog period may need to be revised with kernel changes/updates
-        // since the watchdog is `tickled()` at the start of every kernel loop
-        // see: https://github.com/tock/tock/blob/eb3f7ce59434b7ac1b77ef1ab7dd2afad1a62ac5/kernel/src/kernel.rs#L448
+        // since the watchdog is `tickled()` each time before the kernel decides
+        // what to execute next
         let bark_cycles = self.ms_to_cycles(500);
         // ~1000ms bite period
         let bite_cycles = bark_cycles.saturating_mul(2);
