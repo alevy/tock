@@ -5,8 +5,7 @@
 //! Chip trait setup.
 
 use core::fmt::Write;
-use kernel::platform::chip::Chip;
-use kernel::platform::chip::InterruptService;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 use crate::adc;
 use crate::clocks::Clocks;
@@ -25,7 +24,8 @@ use crate::uart::Uart;
 use crate::usb;
 use crate::watchdog::Watchdog;
 use crate::xosc::Xosc;
-use cortexm0p::{CortexM0P, CortexMVariant, interrupt_mask};
+use cortexm0p::CortexM0P;
+use cortexm0p::CortexMVariant;
 
 #[repr(u8)]
 pub enum Processor {
@@ -38,8 +38,6 @@ pub struct Rp2040<'a, I: InterruptService + 'a> {
     userspace_kernel_boundary: cortexm0p::syscall::SysCall,
     interrupt_service: &'a I,
     sio: &'a SIO,
-    processor0_interrupt_mask: (u128, u128),
-    processor1_interrupt_mask: (u128, u128),
 }
 
 impl<'a, I: InterruptService> Rp2040<'a, I> {
@@ -52,8 +50,6 @@ impl<'a, I: InterruptService> Rp2040<'a, I> {
             userspace_kernel_boundary: cortexm0p::syscall::SysCall::new(),
             interrupt_service,
             sio,
-            processor0_interrupt_mask: interrupt_mask!(interrupts::SIO_IRQ_PROC1),
-            processor1_interrupt_mask: interrupt_mask!(interrupts::SIO_IRQ_PROC0),
         }
     }
 }
@@ -78,33 +74,24 @@ impl<I: InterruptService> Chip for Rp2040<'_, I> {
         }
     }
 
-    fn service_pending_interrupts(&self) {
-        let mask = match self.sio.get_processor() {
-            Processor::Processor0 => self.processor0_interrupt_mask,
-            Processor::Processor1 => self.processor1_interrupt_mask,
-        };
-        while let Some(interrupt) = cortexm0p::nvic::next_pending_with_mask(mask) {
-            // ignore SIO_IRQ_PROC1 as it is intended for processor 1
-            // not able to unset its pending status
-            // probably only processor 1 can unset the pending by reading the fifo
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt {}", interrupt);
-            }
-            let n = cortexm0p::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        // ignore SIO_IRQ_PROC1 as it is intended for processor 1
-        // not able to unset its pending status
-        // probably only processor 1 can unset the pending by reading the fifo
-        let mask = match self.sio.get_processor() {
-            Processor::Processor0 => self.processor0_interrupt_mask,
-            Processor::Processor1 => self.processor1_interrupt_mask,
-        };
-        cortexm0p::nvic::has_pending_with_mask(mask)
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        // Most drivers don't enable their interrupt in the NVIC.
+        cortexm0p::nvic::enable_all();
+        // Ignore the interrupt that is intended for the other processor. It
+        // likely remains pending, as only that processor can read its FIFO.
+        cortexm0p::nvic::Nvic::new(match self.sio.get_processor() {
+            Processor::Processor0 => interrupts::SIO_IRQ_PROC1,
+            Processor::Processor1 => interrupts::SIO_IRQ_PROC0,
+        })
+        .disable();
+
+        cortexm0p::direct::run(kernel)
     }
 
     fn mpu(&self) -> &Self::MPU {
@@ -116,8 +103,7 @@ impl<I: InterruptService> Chip for Rp2040<'_, I> {
     }
 
     fn sleep(&self) {
-        let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
-        cortexm0p::support::wfi(&cap);
+        // The CPU sleeps once the handler of the kernel returned.
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R
