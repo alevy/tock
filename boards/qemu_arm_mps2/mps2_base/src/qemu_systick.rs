@@ -101,7 +101,7 @@ impl SchedulerTimer for QemuMps2SysTick {
         // Deliberately not a passthrough to `inner.reset()`: that stops the
         // counter and zeroes `SYST_CVR`/`SYST_RVR`, which is the write that
         // wedges QEMU's ptimer (see the module documentation). Leaving the
-        // counter running is harmless -- `do_process` always calls
+        // counter running is harmless -- `start_timeslice` always calls
         // `start()` again immediately after `reset()` when a real
         // timeslice is wanted at all (see `kernel/src/kernel.rs`), so there
         // is nothing useful to reset to in the meantime.
