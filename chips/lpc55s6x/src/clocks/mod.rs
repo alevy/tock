@@ -10,11 +10,11 @@
 //! clarity and maintainability across the Tock kernel codebase.
 
 pub mod syscon;
-use crate::clocks::syscon::SYSCON_BASE;
+use crate::clocks::syscon::{AHBCLKCTRL2, PRESETCTRL2, SYSCON_BASE};
 
 use self::syscon::SysconRegisters;
 use enum_primitive::{cast::FromPrimitive, enum_from_primitive};
-use kernel::utilities::registers::interfaces::ReadWriteable;
+use tock_registers_v0::interfaces::{ReadWriteable, Readable};
 
 pub enum Peripheral {
     Flexcomm0,
@@ -81,6 +81,40 @@ impl Clock {
         );
     }
 
+    /// Enable the RNG clock and pulse the RNG reset. The RNG entropy sources
+    /// must be powered up first with `Pmc::power_up_rng`.
+    pub fn start_rng_clock(&self) {
+        self.syscon
+            .ahbclkctrl2
+            .modify(AHBCLKCTRL2::RNG::EnableClock);
+
+        self.syscon
+            .presetctrl2
+            .modify(PRESETCTRL2::RNG_RST::BlocIsReset);
+        self.syscon
+            .presetctrl2
+            .modify(PRESETCTRL2::RNG_RST::BlocIsNotReset);
+    }
+
+    /// Enable the HASH-AES (HASHCRYPT) clock and pulse its reset.
+    pub fn start_hashcrypt_clock(&self) {
+        self.syscon
+            .ahbclkctrl2
+            .modify(AHBCLKCTRL2::HASH_AES::EnableClock);
+
+        self.syscon
+            .presetctrl2
+            .modify(PRESETCTRL2::HASH_AES_RST::BlocIsReset);
+        self.syscon
+            .presetctrl2
+            .modify(PRESETCTRL2::HASH_AES_RST::BlocIsNotReset);
+    }
+
+    /// Whether the HASH-AES (HASHCRYPT) clock is enabled.
+    pub fn is_hashcrypt_clock_enabled(&self) -> bool {
+        self.syscon.ahbclkctrl2.is_set(AHBCLKCTRL2::HASH_AES)
+    }
+
     pub fn start_timer_clocks(&self) {
         self.syscon
             .ctimerclksel0
@@ -91,6 +125,50 @@ impl Clock {
             .modify(syscon::AHBCLKCTRL1::TIMER0::SET);
 
         self.syscon.clkoutsel.modify(syscon::CLKOUTSEL::SEL::SET);
+    }
+
+    /// Enable the clocks of both DMA controllers and reset them.
+    pub fn start_dma_clocks(&self) {
+        self.syscon
+            .ahbclkctrl0
+            .modify(syscon::AHBCLKCTRL0::DMA0::SET);
+        self.syscon
+            .ahbclkctrl2
+            .modify(syscon::AHBCLKCTRL2::DMA1::SET);
+
+        self.syscon
+            .presetctrl0
+            .modify(syscon::PRESETCTRL0::DMA0_RST::SET);
+        while !self
+            .syscon
+            .presetctrl0
+            .is_set(syscon::PRESETCTRL0::DMA0_RST)
+        {}
+        self.syscon
+            .presetctrl0
+            .modify(syscon::PRESETCTRL0::DMA0_RST::CLEAR);
+        while self
+            .syscon
+            .presetctrl0
+            .is_set(syscon::PRESETCTRL0::DMA0_RST)
+        {}
+
+        self.syscon
+            .presetctrl2
+            .modify(syscon::PRESETCTRL2::DMA1_RST::SET);
+        while !self
+            .syscon
+            .presetctrl2
+            .is_set(syscon::PRESETCTRL2::DMA1_RST)
+        {}
+        self.syscon
+            .presetctrl2
+            .modify(syscon::PRESETCTRL2::DMA1_RST::CLEAR);
+        while self
+            .syscon
+            .presetctrl2
+            .is_set(syscon::PRESETCTRL2::DMA1_RST)
+        {}
     }
 
     pub fn set_frg_clock_source(&self, frg_id: FrgId, source: FrgClockSource) {

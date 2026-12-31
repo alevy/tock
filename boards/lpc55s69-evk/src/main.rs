@@ -20,29 +20,45 @@ use kernel::platform::chip::Chip;
 use kernel::platform::{KernelResources, SyscallDriverLookup};
 use kernel::utilities::single_thread_value::SingleThreadValue;
 use kernel::{capabilities, create_capability, static_init};
-use lpc55s6x::chip::{Lpc55s69, Lpc55s69DefaultPeripheral};
+use lpc55s6x::chip::{Lpc55s69, Lpc55s69DefaultPeripherals};
 use lpc55s6x::clocks::{self, Clock, FrgClockSource, FrgId};
+use lpc55s6x::dma::{DMA0_CHANNELS, DMA1_CHANNELS, DmaDescriptorTable};
 use lpc55s6x::flexcomm::{self};
 use lpc55s6x::gpio::{GpioPin, LPCPin};
 use lpc55s6x::iocon::{Config, Function, Pull, Slew};
 use lpc55s6x::pint::Edge;
+use lpc55s6x::pmc::Pmc;
 
 kernel::stack_size! {0x4000}
+
+/// Digest length of SHA-256, the algorithm exposed by the SHA syscall driver.
+const SHA256_DIGEST_LEN: usize = 32;
 
 fn system_init() {
     let clocks = Clock::new();
     clocks.start_gpio_clocks();
     clocks.start_timer_clocks();
+    clocks.start_dma_clocks();
+    Pmc::new().power_up_rng();
+    clocks.start_rng_clock();
+    clocks.start_hashcrypt_clock();
 }
 
 unsafe fn get_peripherals(
     clocks: &'static Clock,
     flexcomm: &'static flexcomm::Flexcomm,
-) -> &'static Lpc55s69DefaultPeripheral<'static> {
-    static_init!(
-        Lpc55s69DefaultPeripheral,
-        Lpc55s69DefaultPeripheral::new(clocks, flexcomm)
-    )
+) -> &'static Lpc55s69DefaultPeripherals<'static> {
+    let dma0_descriptors =
+        static_init!(DmaDescriptorTable<DMA0_CHANNELS>, DmaDescriptorTable::new());
+    let dma1_descriptors =
+        static_init!(DmaDescriptorTable<DMA1_CHANNELS>, DmaDescriptorTable::new());
+    // SAFETY: `get_peripherals` is only called once, from `main`, and no other
+    // code in this board accesses the DMA controllers or their descriptor
+    // tables.
+    let peripherals = unsafe {
+        Lpc55s69DefaultPeripherals::new(clocks, flexcomm, dma0_descriptors, dma1_descriptors)
+    };
+    static_init!(Lpc55s69DefaultPeripherals, peripherals)
 }
 
 const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
@@ -51,10 +67,19 @@ const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
 // Number of concurrent processes this platform supports.
 const NUM_PROCS: usize = 4;
 
-type ChipHw = Lpc55s69<'static, Lpc55s69DefaultPeripheral<'static>>;
+/// Whether to send debug and panic output over UART or Segger RTT.
+///
+/// - Set to false to use UART.
+/// - Set to true to use Segger RTT. Note that RTT output blocks once its
+///   buffer is full, so a debugger must be attached and reading the RTT
+///   channel, otherwise the kernel will hang when printing (e.g. on panic).
+const RTT_DEBUGGING: bool = false;
+
+type ChipHw = Lpc55s69<'static, Lpc55s69DefaultPeripherals<'static>>;
 
 /// Static variables used by io.rs.
 type ProcessPrinterInUse = capsules_system::process_printer::ProcessPrinterText;
+type SchedulerTimerInUse = cortexm33::systick::SysTick<cortexm33::systick::FixedMhz<12>>;
 
 static PANIC_RESOURCES: SingleThreadValue<PanicResources<ChipHw, ProcessPrinterInUse>> =
     SingleThreadValue::new();
@@ -68,8 +93,13 @@ pub struct Lpc55s69evk {
     gpio: &'static capsules_core::gpio::GPIO<'static, lpc55s6x::gpio::GpioPin<'static>>,
     led: &'static capsules_core::led::LedDriver<'static, LedLow<'static, GpioPin<'static>>, 1>,
     button: &'static capsules_core::button::Button<'static, lpc55s6x::gpio::GpioPin<'static>>,
+    rng: &'static components::rng::RngComponentType<lpc55s6x::rng::RNG<'static>>,
+    sha: &'static components::sha::ShaDriverComponentType<
+        lpc55s6x::hashcrypt::Hashcrypt<'static>,
+        SHA256_DIGEST_LEN,
+    >,
     scheduler: &'static RoundRobinSched<'static>,
-    systick: cortexm33::systick::SysTick,
+    systick: SchedulerTimerInUse,
 }
 
 impl SyscallDriverLookup for Lpc55s69evk {
@@ -83,17 +113,19 @@ impl SyscallDriverLookup for Lpc55s69evk {
             capsules_core::led::DRIVER_NUM => f(Some(self.led)),
             capsules_core::button::DRIVER_NUM => f(Some(self.button)),
             capsules_core::gpio::DRIVER_NUM => f(Some(self.gpio)),
+            capsules_core::rng::DRIVER_NUM => f(Some(self.rng)),
+            capsules_extra::sha256_driver::DRIVER_NUM => f(Some(self.sha)),
             _ => f(None),
         }
     }
 }
 
-impl KernelResources<Lpc55s69<'static, Lpc55s69DefaultPeripheral<'static>>> for Lpc55s69evk {
+impl KernelResources<Lpc55s69<'static, Lpc55s69DefaultPeripherals<'static>>> for Lpc55s69evk {
     type SyscallDriverLookup = Self;
     type SyscallFilter = ();
     type ProcessFault = ();
     type Scheduler = RoundRobinSched<'static>;
-    type SchedulerTimer = cortexm33::systick::SysTick;
+    type SchedulerTimer = SchedulerTimerInUse;
     type WatchDog = ();
     type ContextSwitchCallback = ();
 
@@ -124,7 +156,7 @@ impl KernelResources<Lpc55s69<'static, Lpc55s69DefaultPeripheral<'static>>> for 
 unsafe fn start() -> (
     &'static kernel::Kernel,
     Lpc55s69evk,
-    &'static Lpc55s69<'static, Lpc55s69DefaultPeripheral<'static>>,
+    &'static Lpc55s69<'static, Lpc55s69DefaultPeripherals<'static>>,
 ) {
     ChipHw::init();
 
@@ -146,9 +178,12 @@ unsafe fn start() -> (
     let peripherals = get_peripherals(clock, flexcomm0);
 
     peripherals.pins.init();
+    peripherals.dma0.init();
+    peripherals.dma1.init();
+    peripherals.init();
 
     let chip = static_init!(
-        Lpc55s69<Lpc55s69DefaultPeripheral>,
+        Lpc55s69<Lpc55s69DefaultPeripherals>,
         Lpc55s69::new(peripherals)
     );
 
@@ -285,6 +320,25 @@ unsafe fn start() -> (
         LedLow::new(led_pin)
     ));
 
+    let rng = components::rng::RngComponent::new(
+        board_kernel,
+        capsules_core::rng::DRIVER_NUM,
+        &peripherals.rng,
+        create_capability!(capabilities::MemoryAllocationCapability),
+    )
+    .finalize(components::rng_component_static!(lpc55s6x::rng::RNG));
+
+    let sha = components::sha::ShaDriverComponent::new(
+        board_kernel,
+        capsules_extra::sha256_driver::DRIVER_NUM,
+        &peripherals.hashcrypt,
+        create_capability!(capabilities::MemoryAllocationCapability),
+    )
+    .finalize(components::sha_driver_component_static!(
+        lpc55s6x::hashcrypt::Hashcrypt<'static>,
+        SHA256_DIGEST_LEN,
+    ));
+
     const INPUTMUX_SRC: u8 = 41;
 
     peripherals
@@ -332,13 +386,16 @@ unsafe fn start() -> (
         hw_flow_control: false,
     };
     uart.configure(params).unwrap();
+    uart.enable_dma(&peripherals.dma0);
 
     (*addr_of_mut!(io::WRITER)).set_uart(&peripherals.uart);
 
-    let rtt_memory = components::segger_rtt::SeggerRttMemoryComponent::new()
-        .finalize(components::segger_rtt_memory_component_static!());
+    if RTT_DEBUGGING {
+        let rtt_memory = components::segger_rtt::SeggerRttMemoryComponent::new()
+            .finalize(components::segger_rtt_memory_component_static!());
 
-    (*addr_of_mut!(io::WRITER)).set_rtt_memory(rtt_memory.rtt_memory);
+        (*addr_of_mut!(io::WRITER)).set_rtt_memory(rtt_memory.rtt_memory);
+    }
 
     let uart_mux = components::console::UartMuxComponent::new(uart, 115200)
         .finalize(components::uart_mux_component_static!());
@@ -377,6 +434,11 @@ unsafe fn start() -> (
         mux_alarm,
         process_printer,
         None,
+        Some(|| {
+            cortexm33::support::hardfault(&kernel::create_capability!(
+                kernel::capabilities::CpuStateControlCapability
+            ))
+        }),
         process_console_cap,
     )
     .finalize(components::process_console_component_static!(
@@ -394,8 +456,10 @@ unsafe fn start() -> (
         gpio,
         button,
         led,
+        rng,
+        sha,
         scheduler,
-        systick: cortexm33::systick::SysTick::new_with_calibration(12_000_000),
+        systick: cortexm33::systick::SysTick::new_fixed_mhz(),
     };
 
     // These symbols are defined in the linker script.
@@ -432,6 +496,13 @@ unsafe fn start() -> (
         kernel::debug!("{:?}", err);
     });
     kernel::debug!("LPC55S69-EVK Booting (Fixed Version)");
+
+    // Initialize the RNG after the console is up, so that a failure is
+    // reported instead of silently stalling boot.
+    if let Err(e) = peripherals.rng.init() {
+        kernel::debug!("RNG initialization failed: {:?}", e);
+    }
+
     (board_kernel, lpc55, chip)
 }
 

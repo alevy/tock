@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright Tock Contributors 2026.
 
+pub mod earlgrey_cw310;
 pub mod hifive1;
 pub mod qemu_an385;
 pub mod qemu_an386;
+pub mod qemu_an386_appload;
 pub mod qemu_rv32_virt;
 pub mod qemu_rv64_virt;
 
@@ -28,4 +30,6 @@ pub static BOARDS: &[&Board] = &[
     &qemu_rv32_virt::BOARD,
     &qemu_an385::BOARD,
     &qemu_an386::BOARD,
+    &earlgrey_cw310::BOARD,
+    &qemu_an386_appload::BOARD,
 ];

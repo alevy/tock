@@ -15,12 +15,13 @@ use kernel::debug::PanicResources;
 use kernel::hil;
 use kernel::platform::KernelResources;
 use kernel::platform::SyscallDriverLookup;
-use kernel::utilities::registers::interfaces::ReadWriteable;
 use kernel::utilities::single_thread_value::SingleThreadValue;
 use kernel::{create_capability, debug, static_init};
 use qemu_rv64_virt_chip::chip::{QemuRv64VirtChip, QemuRv64VirtDefaultPeripherals};
 use rv64i::csr;
 use rv64i::dma_fence::RiscvCoherentDmaFence;
+use rv64i::interrupt_controller::InterruptController;
+use tock_registers_v0::interfaces::ReadWriteable;
 
 pub mod io;
 
@@ -221,7 +222,7 @@ pub unsafe fn start() -> (
         );
 
     // Basic setup of the RISC-V IMAC platform
-    rv64i::configure_trap_handler();
+    rv64i::interrupt_controller::Clint::configure_trap_handler();
 
     // Initialize deferred calls very early.
     kernel::deferred_call::initialize_deferred_call_state::<
@@ -707,6 +708,11 @@ pub unsafe fn start() -> (
         mux_alarm,
         process_printer,
         None,
+        Some(|| {
+            rv64i::support::hardfault(&kernel::create_capability!(
+                kernel::capabilities::CpuStateControlCapability
+            ))
+        }),
         process_console_cap,
     )
     .finalize(components::process_console_component_static!(

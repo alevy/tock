@@ -13,16 +13,16 @@ use crate::pm::{Clock, HSBClock, PBBClock, disable_clock, enable_clock};
 use crate::scif;
 use core::cell::Cell;
 use core::slice;
+use core::sync::atomic::AtomicU8;
 use kernel::debug as debugln;
 use kernel::hil;
 use kernel::hil::usb::TransferType;
 use kernel::utilities::StaticRef;
 use kernel::utilities::cells::OptionalCell;
-use kernel::utilities::registers::interfaces::{ReadWriteable, Readable, Writeable};
-use kernel::utilities::registers::{
-    FieldValue, InMemoryRegister, LocalRegisterCopy, ReadOnly, ReadWrite, WriteOnly,
-    register_bitfields,
-};
+use tock_registers_v0::fields::FieldValue;
+use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers_v0::registers::{InMemoryRegister, ReadOnly, ReadWrite, WriteOnly};
+use tock_registers_v0::{LocalRegisterCopy, register_bitfields, register_structs};
 
 // The following macros provide some diagnostics and panics(!)
 // while this module is experimental and should eventually be removed or
@@ -52,65 +52,60 @@ macro_rules! internal_err {
     };
 }
 
-#[repr(C)]
-struct UsbcRegisters {
-    udcon: ReadWrite<u32, DeviceControl::Register>,
-    udint: ReadOnly<u32, DeviceInterrupt::Register>,
-    udintclr: WriteOnly<u32, DeviceInterrupt::Register>,
-    udintset: WriteOnly<u32, DeviceInterrupt::Register>,
-    udinte: ReadOnly<u32, DeviceInterrupt::Register>,
-    udinteclr: WriteOnly<u32, DeviceInterrupt::Register>,
-    udinteset: WriteOnly<u32, DeviceInterrupt::Register>,
-    uerst: ReadWrite<u32>,
-    udfnum: ReadOnly<u32>,
-    _reserved0: [u8; 0xdc], // 220 bytes
-    // Note that the SAM4L supports only 8 endpoints, but the registers
-    // are laid out such that there is room for 12.
-    // 0x100
-    uecfg: [ReadWrite<u32, EndpointConfig::Register>; 12],
-    uesta: [ReadOnly<u32, EndpointStatus::Register>; 12],
-    uestaclr: [WriteOnly<u32, EndpointStatus::Register>; 12],
-    uestaset: [WriteOnly<u32, EndpointStatus::Register>; 12],
-    uecon: [ReadOnly<u32, EndpointControl::Register>; 12],
-    ueconset: [WriteOnly<u32, EndpointControl::Register>; 12],
-    ueconclr: [WriteOnly<u32, EndpointControl::Register>; 12],
-    _reserved1: [u8; 0x1b0], // 432 bytes
-    // 0x400 = 1024
-    uhcon: ReadWrite<u32>,
-    uhint: ReadOnly<u32>,
-    uhintclr: WriteOnly<u32>,
-    uhintset: WriteOnly<u32>,
-    uhinte: ReadOnly<u32>,
-    uhinteclr: WriteOnly<u32>,
-    uhinteset: WriteOnly<u32>,
-    uprst: ReadWrite<u32>,
-    uhfnum: ReadWrite<u32>,
-    uhsofc: ReadWrite<u32>,
-    _reserved2: [u8; 0xd8], // 216 bytes
-    // 0x500 = 1280
-    upcfg: [ReadWrite<u32>; 12],
-    upsta: [ReadOnly<u32>; 12],
-    upstaclr: [WriteOnly<u32>; 12],
-    upstaset: [WriteOnly<u32>; 12],
-    upcon: [ReadOnly<u32>; 12],
-    upconset: [WriteOnly<u32>; 12],
-    upconclr: [WriteOnly<u32>; 12],
-    upinrq: [ReadWrite<u32>; 12],
-    _reserved3: [u8; 0x180], // 384 bytes
-    // 0x800 = 2048
-    usbcon: ReadWrite<u32, Control::Register>,
-    usbsta: ReadOnly<u32, Status::Register>,
-    usbstaclr: WriteOnly<u32>,
-    usbstaset: WriteOnly<u32>,
-    _reserved4: [u8; 8],
-    // 0x818
-    uvers: ReadOnly<u32>,
-    ufeatures: ReadOnly<u32>,
-    uaddrsize: ReadOnly<u32>,
-    uname1: ReadOnly<u32>,
-    uname2: ReadOnly<u32>,
-    usbfsm: ReadOnly<u32>,
-    udesc: ReadWrite<u32>,
+register_structs! {
+    UsbcRegisters {
+        (0x000 => udcon: ReadWrite<u32, DeviceControl::Register>),
+        (0x004 => udint: ReadOnly<u32, DeviceInterrupt::Register>),
+        (0x008 => udintclr: WriteOnly<u32, DeviceInterrupt::Register>),
+        (0x00C => udintset: WriteOnly<u32, DeviceInterrupt::Register>),
+        (0x010 => udinte: ReadOnly<u32, DeviceInterrupt::Register>),
+        (0x014 => udinteclr: WriteOnly<u32, DeviceInterrupt::Register>),
+        (0x018 => udinteset: WriteOnly<u32, DeviceInterrupt::Register>),
+        (0x01C => uerst: ReadWrite<u32>),
+        (0x020 => udfnum: ReadOnly<u32>),
+        (0x024 => _reserved0: [u8; 0xdc]),
+        (0x100 => uecfg: [ReadWrite<u32, EndpointConfig::Register>; 12]),
+        (0x130 => uesta: [ReadOnly<u32, EndpointStatus::Register>; 12]),
+        (0x160 => uestaclr: [WriteOnly<u32, EndpointStatus::Register>; 12]),
+        (0x190 => uestaset: [WriteOnly<u32, EndpointStatus::Register>; 12]),
+        (0x1C0 => uecon: [ReadOnly<u32, EndpointControl::Register>; 12]),
+        (0x1F0 => ueconset: [WriteOnly<u32, EndpointControl::Register>; 12]),
+        (0x220 => ueconclr: [WriteOnly<u32, EndpointControl::Register>; 12]),
+        (0x250 => _reserved1: [u8; 0x1b0]),
+        (0x400 => uhcon: ReadWrite<u32>),
+        (0x404 => uhint: ReadOnly<u32>),
+        (0x408 => uhintclr: WriteOnly<u32>),
+        (0x40C => uhintset: WriteOnly<u32>),
+        (0x410 => uhinte: ReadOnly<u32>),
+        (0x414 => uhinteclr: WriteOnly<u32>),
+        (0x418 => uhinteset: WriteOnly<u32>),
+        (0x41C => uprst: ReadWrite<u32>),
+        (0x420 => uhfnum: ReadWrite<u32>),
+        (0x424 => uhsofc: ReadWrite<u32>),
+        (0x428 => _reserved2: [u8; 0xd8]),
+        (0x500 => upcfg: [ReadWrite<u32>; 12]),
+        (0x530 => upsta: [ReadOnly<u32>; 12]),
+        (0x560 => upstaclr: [WriteOnly<u32>; 12]),
+        (0x590 => upstaset: [WriteOnly<u32>; 12]),
+        (0x5C0 => upcon: [ReadOnly<u32>; 12]),
+        (0x5F0 => upconset: [WriteOnly<u32>; 12]),
+        (0x620 => upconclr: [WriteOnly<u32>; 12]),
+        (0x650 => upinrq: [ReadWrite<u32>; 12]),
+        (0x680 => _reserved3: [u8; 0x180]),
+        (0x800 => usbcon: ReadWrite<u32, Control::Register>),
+        (0x804 => usbsta: ReadOnly<u32, Status::Register>),
+        (0x808 => usbstaclr: WriteOnly<u32>),
+        (0x80C => usbstaset: WriteOnly<u32>),
+        (0x810 => _reserved4: [u8; 8]),
+        (0x818 => uvers: ReadOnly<u32>),
+        (0x81C => ufeatures: ReadOnly<u32>),
+        (0x820 => uaddrsize: ReadOnly<u32>),
+        (0x824 => uname1: ReadOnly<u32>),
+        (0x828 => uname2: ReadOnly<u32>),
+        (0x82C => usbfsm: ReadOnly<u32>),
+        (0x830 => udesc: ReadWrite<u32>),
+        (0x834 => @END),
+    }
 }
 
 register_bitfields![u32,
@@ -472,15 +467,10 @@ impl<'a> Usbc<'a> {
 
     /// Provide a buffer for transfers in and out of the given endpoint
     /// (The controller need not be enabled before calling this method.)
-    fn endpoint_bank_set_buffer(
-        &self,
-        endpoint: EndpointIndex,
-        bank: BankIndex,
-        buf: &[InMemoryRegister<u8>],
-    ) {
+    fn endpoint_bank_set_buffer(&self, endpoint: EndpointIndex, bank: BankIndex, buf: &[AtomicU8]) {
         let e: usize = From::from(endpoint);
         let b: usize = From::from(bank);
-        let p: *const InMemoryRegister<u8> = buf.as_ptr();
+        let p: *const AtomicU8 = buf.as_ptr();
         let p: *mut u8 = p.cast_mut().cast();
 
         debug1!("Set Endpoint{}/Bank{} addr={:8?}", e, b, p);
@@ -1443,7 +1433,7 @@ impl<'a> hil::usb::UsbController<'a> for Usbc<'a> {
         self.client.set(client);
     }
 
-    fn endpoint_set_ctrl_buffer(&self, buf: &'a [InMemoryRegister<u8>]) {
+    fn endpoint_set_ctrl_buffer(&self, buf: &'a [AtomicU8]) {
         if buf.len() < 8 {
             client_err!("Bad endpoint buffer size");
         }
@@ -1451,7 +1441,7 @@ impl<'a> hil::usb::UsbController<'a> for Usbc<'a> {
         self.endpoint_bank_set_buffer(EndpointIndex::new(0), BankIndex::Bank0, buf);
     }
 
-    fn endpoint_set_in_buffer(&self, endpoint: usize, buf: &'a [InMemoryRegister<u8>]) {
+    fn endpoint_set_in_buffer(&self, endpoint: usize, buf: &'a [AtomicU8]) {
         if buf.len() < 8 {
             client_err!("Bad endpoint buffer size");
         }
@@ -1459,7 +1449,7 @@ impl<'a> hil::usb::UsbController<'a> for Usbc<'a> {
         self.endpoint_bank_set_buffer(EndpointIndex::new(endpoint), BankIndex::Bank0, buf);
     }
 
-    fn endpoint_set_out_buffer(&self, endpoint: usize, buf: &'a [InMemoryRegister<u8>]) {
+    fn endpoint_set_out_buffer(&self, endpoint: usize, buf: &'a [AtomicU8]) {
         if buf.len() < 8 {
             client_err!("Bad endpoint buffer size");
         }

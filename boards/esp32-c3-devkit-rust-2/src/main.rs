@@ -14,17 +14,17 @@ use kernel::capabilities;
 use kernel::component::Component;
 use kernel::debug::PanicResources;
 use kernel::platform::{KernelResources, SyscallDriverLookup};
-use kernel::utilities::registers::interfaces::ReadWriteable;
 use kernel::utilities::single_thread_value::SingleThreadValue;
 use kernel::{create_capability, debug, hil, static_init};
 use rv32i::csr;
+use tock_registers_v0::interfaces::ReadWriteable;
 
 pub mod io;
 
 const NUM_PROCS: usize = 4;
 
 type ChipHw = esp32_c3::chip::Esp32C3<'static, Esp32C3DefaultPeripherals<'static>>;
-type AlarmHw = esp32_c3::timg::TimG<'static>;
+type AlarmHw = esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>;
 type SchedulerTimerHw =
     components::virtual_scheduler_timer::VirtualSchedulerTimerNoMuxComponentType<AlarmHw>;
 type ProcessPrinterInUse = capsules_system::process_printer::ProcessPrinterText;
@@ -45,14 +45,14 @@ type ConsoleDriver = components::console::ConsoleComponentType;
 type AlarmDriver = components::alarm::AlarmDriverComponentType<AlarmHw>;
 type RngDriver = components::rng::RngComponentType<esp32_c3::rng::Rng<'static>>;
 type GpioHw = esp32::gpio::GpioPin<'static>;
-type LedHw = components::sk68xx::Sk68xxLedComponentType<GpioHw, 3>;
+type LedHw = components::ws2812::Ws2812LedComponentType<GpioHw>;
 type LedDriver = components::led::LedsComponentType<LedHw, 3>;
 type ButtonDriver = components::button::ButtonComponentType<GpioHw>;
 
 type I2cDeviceHw =
     capsules_core::virtualizers::virtual_i2c::I2CDevice<'static, esp32_c3::i2c::I2c<'static>>;
 type Shtc3Hw = components::shtc3::Shtc3ComponentType<
-    VirtualMuxAlarm<'static, esp32_c3::timg::TimG<'static>>,
+    VirtualMuxAlarm<'static, esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>>,
     I2cDeviceHw,
 >;
 type TemperatureDriver = components::temperature::TemperatureComponentType<Shtc3Hw>;
@@ -186,6 +186,9 @@ unsafe fn setup() -> (
         .sysreg
         .use_pll_clock_source(PllFrequency::MHz320, CpuFrequency::MHz160);
 
+    hil::time::Counter::start(&peripherals.timg0).unwrap();
+    hil::time::Counter::start(&peripherals.timg1).unwrap();
+
     // The mask ROM leaves flash in single-bit mode at 20 MHz. Switch flash
     // reads to a faster mode (DIO or QIO at 80MHz).
     //
@@ -305,20 +308,23 @@ unsafe fn setup() -> (
     // Create a shared virtualization mux layer on top of a single hardware
     // alarm.
     let mux_alarm = static_init!(
-        MuxAlarm<'static, esp32_c3::timg::TimG>,
+        MuxAlarm<'static, esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>>,
         MuxAlarm::new(&peripherals.timg0)
     );
     hil::time::Alarm::set_alarm_client(&peripherals.timg0, mux_alarm);
 
     // Alarm
     let virtual_alarm_user = static_init!(
-        VirtualMuxAlarm<'static, esp32_c3::timg::TimG>,
+        VirtualMuxAlarm<'static, esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>>,
         VirtualMuxAlarm::new(mux_alarm)
     );
     virtual_alarm_user.setup();
 
     let alarm = static_init!(
-        capsules_core::alarm::AlarmDriver<'static, VirtualMuxAlarm<'static, esp32_c3::timg::TimG>>,
+        capsules_core::alarm::AlarmDriver<
+            'static,
+            VirtualMuxAlarm<'static, esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>>,
+        >,
         capsules_core::alarm::AlarmDriver::new(
             virtual_alarm_user,
             board_kernel.create_grant(capsules_core::alarm::DRIVER_NUM, &memory_allocation_cap)
@@ -336,7 +342,7 @@ unsafe fn setup() -> (
         mux_alarm,
     )
     .finalize(components::shtc3_component_static!(
-        esp32_c3::timg::TimG,
+        esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>,
         esp32_c3::i2c::I2c
     ));
 
@@ -362,7 +368,7 @@ unsafe fn setup() -> (
         mux_alarm,
     )
     .finalize(components::icm42670p_component_static!(
-        esp32_c3::timg::TimG,
+        esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>,
         esp32_c3::i2c::I2c
     ));
 
@@ -378,14 +384,14 @@ unsafe fn setup() -> (
     //
 
     let led_gpio = &peripherals.gpio[2];
-    let sk68xx = components::sk68xx::Sk68xxComponent::new(led_gpio, rv32i::support::nop)
-        .finalize(components::sk68xx_component_static_esp32c3_160mhz!(GpioHw,));
+    let ws2812 = components::ws2812::Ws2812Component::new(led_gpio, esp32_c3::ws2812::write_frame)
+        .finalize(components::ws2812_component_static!(GpioHw));
 
     let led = components::led::LedsComponent::new().finalize(components::led_component_static!(
         LedHw,
-        capsules_extra::sk68xx::Sk68xxLed::new(sk68xx, 0), // red
-        capsules_extra::sk68xx::Sk68xxLed::new(sk68xx, 1), // green
-        capsules_extra::sk68xx::Sk68xxLed::new(sk68xx, 2), // blue
+        capsules_extra::ws2812::Ws2812Led::new(ws2812, 0), // red
+        capsules_extra::ws2812::Ws2812Led::new(ws2812, 1), // green
+        capsules_extra::ws2812::Ws2812Led::new(ws2812, 2), // blue
     ));
 
     //
@@ -441,10 +447,15 @@ unsafe fn setup() -> (
         mux_alarm,
         process_printer,
         None,
+        Some(|| {
+            rv32i::support::hardfault(&kernel::create_capability!(
+                kernel::capabilities::CpuStateControlCapability
+            ))
+        }),
         process_console_cap,
     )
     .finalize(components::process_console_component_static!(
-        esp32_c3::timg::TimG,
+        esp32_c3::timg::TimG<'static, esp32_c3::timg::Freq20MHz>,
         ProcessConsoleCap
     ));
     let _ = process_console.start();

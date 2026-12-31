@@ -9,35 +9,34 @@
 use core::cell::Cell;
 use core::cmp::min;
 use core::fmt;
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use kernel::hil::usb::TransferType;
-use kernel::utilities::registers::InMemoryRegister;
-use kernel::utilities::registers::interfaces::Readable;
 
 // On Nordic, USB buffers must be 32-bit aligned, with a power-of-2 size. For
 // now we apply these constraints on all platforms.
-#[repr(align(4))]
+#[repr(align(4), C)]
 pub struct Buffer8 {
-    pub buf: [InMemoryRegister<u8>; 8],
+    pub buf: [AtomicU8; 8],
 }
 
 impl Default for Buffer8 {
     fn default() -> Self {
         Self {
-            buf: [const { InMemoryRegister::new(0) }; 8],
+            buf: [const { AtomicU8::new(0) }; 8],
         }
     }
 }
 
-#[repr(align(4))]
+#[repr(align(4), C)]
 pub struct Buffer64 {
-    pub buf: [InMemoryRegister<u8>; 64],
+    pub buf: [AtomicU8; 64],
 }
 
 impl Default for Buffer64 {
     fn default() -> Self {
         Self {
-            buf: [const { InMemoryRegister::new(0) }; 64],
+            buf: [const { AtomicU8::new(0) }; 64],
         }
     }
 }
@@ -54,16 +53,16 @@ pub struct SetupData {
 
 impl SetupData {
     /// Create a `SetupData` structure from a packet received from the wire
-    pub fn get(p: &[InMemoryRegister<u8>]) -> Option<Self> {
+    pub fn get(p: &[AtomicU8]) -> Option<Self> {
         if p.len() < 8 {
             return None;
         }
         Some(SetupData {
-            request_type: DeviceRequestType(p[0].get()),
-            request_code: p[1].get(),
-            value: get_u16(p[2].get(), p[3].get()),
-            index: get_u16(p[4].get(), p[5].get()),
-            length: get_u16(p[6].get(), p[7].get()),
+            request_type: DeviceRequestType(p[0].load(Relaxed)),
+            request_code: p[1].load(Relaxed),
+            value: get_u16(p[2].load(Relaxed), p[3].load(Relaxed)),
+            index: get_u16(p[4].load(Relaxed), p[5].load(Relaxed)),
+            length: get_u16(p[6].load(Relaxed), p[7].load(Relaxed)),
         })
     }
 
@@ -885,16 +884,51 @@ pub struct CdcAcmSetLineCodingData {
 impl CdcAcmSetLineCodingData {
     /// Create a `CdcAcmSetLineCodingData` structure from a packet received
     /// after the ctrl endpoint setup.
-    pub fn get(p: &[InMemoryRegister<u8>]) -> Option<Self> {
+    pub fn get(p: &[AtomicU8]) -> Option<Self> {
         if p.len() < 7 {
             return None;
         }
         Some(CdcAcmSetLineCodingData {
-            baud_rate: get_u32(p[0].get(), p[1].get(), p[2].get(), p[3].get()),
-            stop_bits: p[4].get(),
-            parity: p[5].get(),
-            data_bits: p[6].get(),
+            baud_rate: get_u32(
+                p[0].load(Relaxed),
+                p[1].load(Relaxed),
+                p[2].load(Relaxed),
+                p[3].load(Relaxed),
+            ),
+            stop_bits: p[4].load(Relaxed),
+            parity: p[5].load(Relaxed),
+            data_bits: p[6].load(Relaxed),
         })
+    }
+}
+
+impl Descriptor for CdcAcmSetLineCodingData {
+    fn size(&self) -> usize {
+        7
+    }
+
+    fn write_to_unchecked(&self, buf: &[Cell<u8>]) -> usize {
+        let len = self.size();
+        buf[0].set(self.baud_rate as u8);
+        buf[1].set((self.baud_rate >> 8) as u8);
+        buf[2].set((self.baud_rate >> 16) as u8);
+        buf[3].set((self.baud_rate >> 24) as u8);
+        buf[4].set(self.stop_bits);
+        buf[5].set(self.parity);
+        buf[6].set(self.data_bits);
+        len
+    }
+}
+
+impl Default for CdcAcmSetLineCodingData {
+    fn default() -> Self {
+        // 115200 baud, 1 stop bit, no parity, 8 data bits.
+        CdcAcmSetLineCodingData {
+            baud_rate: 115200,
+            stop_bits: 0,
+            parity: 0,
+            data_bits: 8,
+        }
     }
 }
 

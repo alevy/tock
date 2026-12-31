@@ -14,8 +14,9 @@ use kernel::hil::spi::{ClockPhase, ClockPolarity, SpiMaster, SpiMasterClient};
 use kernel::utilities::StaticRef;
 use kernel::utilities::cells::{MapCell, OptionalCell};
 use kernel::utilities::leasable_buffer::SubSliceMut;
-use kernel::utilities::registers::interfaces::{ReadWriteable, Readable, Writeable};
-use kernel::utilities::registers::{ReadOnly, ReadWrite, register_bitfields, register_structs};
+use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers_v0::registers::{ReadOnly, ReadWrite};
+use tock_registers_v0::{register_bitfields, register_structs};
 
 const IOM0_BASE: StaticRef<IomRegisters> =
     unsafe { StaticRef::new(0x5000_4000 as *const IomRegisters) };
@@ -1400,7 +1401,7 @@ impl<'a> SpiMaster<'a> for Iom<'a> {
         let low_per = if self.spi_phase.get() == ClockPhase::SampleLeading {
             (tot_per - 1) / 2
         } else {
-            (tot_per - 2) / 2
+            tot_per.saturating_sub(2) / 2
         };
 
         self.registers.clkcfg.write(
@@ -1467,10 +1468,12 @@ impl<'a> SpiMaster<'a> for Iom<'a> {
             self.registers
                 .clkcfg
                 .modify(CLKCFG::LOWPER.val((low_per - 1) / 2));
+            self.registers.mspicfg.modify(MSPICFG::SPHA::CLEAR);
         } else {
             self.registers
                 .clkcfg
-                .modify(CLKCFG::LOWPER.val((low_per - 2) / 2));
+                .modify(CLKCFG::LOWPER.val(low_per.saturating_sub(2) / 2));
+            self.registers.mspicfg.modify(MSPICFG::SPHA::SET);
         }
 
         self.spi_phase.set(phase);
