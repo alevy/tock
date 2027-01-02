@@ -8,7 +8,8 @@
 // Increase the recursion limit for SRSS Registers
 #![recursion_limit = "512"]
 
-use cortexm33::{CortexM33, CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
+use cortexm33::CortexM33;
+use cortexm33::{CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
 
 extern "C" {
     // _estack is not really a function, but it makes the types work
@@ -37,7 +38,7 @@ pub static BASE_VECTORS: [unsafe extern "C" fn(); 16] = [
     CortexM33::SVC_HANDLER, // SVC
     unhandled_interrupt,    // DebugMon
     unhandled_interrupt,
-    unhandled_interrupt,        // PendSV
+    CortexM33::PENDSV_HANDLER,  // PendSV
     CortexM33::SYSTICK_HANDLER, // SysTick
 ];
 

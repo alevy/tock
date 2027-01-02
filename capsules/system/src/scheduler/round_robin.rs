@@ -22,7 +22,7 @@ use core::cell::Cell;
 use core::num::NonZeroU32;
 
 use kernel::collections::list::{List, ListLink, ListNode};
-use kernel::platform::chip::Chip;
+use kernel::process::ProcessId;
 use kernel::process::ProcessSlot;
 use kernel::process::StoppedExecutingReason;
 use kernel::scheduler::{Scheduler, SchedulingDecision};
@@ -74,7 +74,7 @@ impl<'a> RoundRobinSched<'a> {
     }
 }
 
-impl<C: Chip> Scheduler<C> for RoundRobinSched<'_> {
+impl Scheduler for RoundRobinSched<'_> {
     fn next(&self) -> SchedulingDecision {
         let mut first_head = None;
         let mut next = None;
@@ -125,6 +125,12 @@ impl<C: Chip> Scheduler<C> for RoundRobinSched<'_> {
         let non_zero_timeslice = NonZeroU32::new(timeslice).unwrap();
 
         SchedulingDecision::RunProcess((next, Some(non_zero_timeslice)))
+    }
+
+    fn continue_process(&self, _: ProcessId, _interrupted: bool) -> bool {
+        // After an interrupt, `next()` would choose the same process again, with
+        // the rest of its timeslice.
+        true
     }
 
     fn result(&self, result: StoppedExecutingReason, execution_time_us: Option<u32>) {

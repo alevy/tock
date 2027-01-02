@@ -36,6 +36,7 @@ pub use cortexm::support;
 pub use cortexm::systick;
 pub use cortexm::thread_id;
 pub use cortexm::unhandled_interrupt;
+pub use cortexv7m::direct;
 
 // Enum with no variants to ensure that this type is not instantiable. It is
 // only used to pass architecture-specific constants and functions via the
@@ -43,26 +44,11 @@ pub use cortexm::unhandled_interrupt;
 pub enum CortexM7 {}
 
 impl cortexm::CortexMVariant for CortexM7 {
-    const GENERIC_ISR: unsafe extern "C" fn() = cortexv7m::generic_isr_arm_v7m;
-    const SYSTICK_HANDLER: unsafe extern "C" fn() = cortexv7m::systick_handler_arm_v7m;
-    const SVC_HANDLER: unsafe extern "C" fn() = cortexv7m::svc_handler_arm_v7m;
-    const HARD_FAULT_HANDLER: unsafe extern "C" fn() = cortexv7m::hard_fault_handler_arm_v7m;
-
-    #[cfg(all(target_arch = "arm", target_os = "none"))]
-    unsafe fn switch_to_user(
-        user_stack: *const usize,
-        process_regs: &mut [usize; 8],
-    ) -> *const usize {
-        unsafe { cortexv7m::switch_to_user_arm_v7m(user_stack, process_regs) }
-    }
-
-    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
-    unsafe fn switch_to_user(
-        _user_stack: *const usize,
-        _process_regs: &mut [usize; 8],
-    ) -> *const usize {
-        unimplemented!()
-    }
+    const GENERIC_ISR: unsafe extern "C" fn() = cortexv7m::direct::interrupt_handler;
+    const SYSTICK_HANDLER: unsafe extern "C" fn() = cortexv7m::direct::interrupt_handler;
+    const SVC_HANDLER: unsafe extern "C" fn() = cortexv7m::direct::svc_handler;
+    const PENDSV_HANDLER: unsafe extern "C" fn() = cortexv7m::direct::pendsv_handler;
+    const HARD_FAULT_HANDLER: unsafe extern "C" fn() = cortexv7m::direct::hard_fault_handler;
 
     #[inline]
     unsafe fn print_cortexm_state(writer: &mut dyn Write) {

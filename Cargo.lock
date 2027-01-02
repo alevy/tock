@@ -140,6 +140,7 @@ name = "cortexm0"
 version = "0.2.4-dev"
 dependencies = [
  "cortexm",
+ "kernel",
 ]
 
 [[package]]
@@ -202,6 +203,7 @@ name = "cortexv7m"
 version = "0.2.4-dev"
 dependencies = [
  "cortexm",
+ "kernel",
 ]
 
 [[package]]

@@ -10,7 +10,9 @@ register_bitfields![usize,
         trap_addr OFFSET(2) NUMBITS(crate::XLEN - 2) [],
         mode OFFSET(0) NUMBITS(2) [
             Direct = 0,
-            Vectored = 1
+            Vectored = 1,
+            /// Only on chips with a CLIC: calls the same handler for everything.
+            ClicDirect = 2
         ]
     ]
 ];

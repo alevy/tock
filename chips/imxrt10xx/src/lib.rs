@@ -24,7 +24,8 @@ pub mod iomuxc_snvs;
 pub mod lpi2c;
 pub mod lpuart;
 
-use cortexm7::{CortexM7, CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
+use cortexm7::CortexM7;
+use cortexm7::{CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
 
 extern "C" {
     // _estack is not really a function, but it makes the types work
@@ -53,7 +54,7 @@ pub static BASE_VECTORS: [unsafe extern "C" fn(); 16] = [
     CortexM7::SVC_HANDLER, // SVC
     unhandled_interrupt,   // DebugMon
     unhandled_interrupt,
-    unhandled_interrupt,       // PendSV
+    CortexM7::PENDSV_HANDLER,  // PendSV
     CortexM7::SYSTICK_HANDLER, // SysTick
 ];
 

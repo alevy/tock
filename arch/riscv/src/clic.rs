@@ -216,37 +216,36 @@ impl Clic {
         }
     }
 
-    /// Get the index (0-256) of the lowest number pending interrupt, or `None` if
-    /// none is pending.
-    pub fn next_pending(&self) -> Option<u32> {
-        if self.in_use_interrupts & (1 << 3) > 0
-            && self.registers.clicintip.msip.is_set(intpend::IntPend)
-        {
-            return Some(3);
-        } else if self.in_use_interrupts & (1 << 7) > 0
-            && self.registers.clicintip.mtip.is_set(intpend::IntPend)
-        {
-            return Some(7);
-        } else if self.in_use_interrupts & (1 << 11) > 0
-            && self.registers.clicintip.meip.is_set(intpend::IntPend)
-        {
-            return Some(11);
-        } else if self.in_use_interrupts & (1 << 12) > 0
-            && self.registers.clicintip.csip.is_set(intpend::IntPend)
-        {
-            return Some(12);
+    /// Get the index (0-256) of the lowest number interrupt that is pending and
+    /// enabled, or `None` if there is none.
+    pub fn next_pending() -> Option<u32> {
+        let pending = &CLIC_BASE.clicintip;
+        let enable = &CLIC_BASE.clicintie;
+        for (index, pending, enable) in [
+            (3, &pending.msip, &enable.msip),
+            (7, &pending.mtip, &enable.mtip),
+            (11, &pending.meip, &enable.meip),
+            (12, &pending.csip, &enable.csip),
+        ] {
+            if pending.is_set(intpend::IntPend) && enable.is_set(inten::IntEn) {
+                return Some(index);
+            }
         }
 
-        for (i, pending) in self.registers.clicintip.localintpend.iter().enumerate() {
-            if self.in_use_interrupts & (1 << (i + 16)) > 0 && pending.is_set(intpend::IntPend) {
+        for (i, (pending, enable)) in pending
+            .localintpend
+            .iter()
+            .zip(enable.localint.iter())
+            .enumerate()
+        {
+            if pending.is_set(intpend::IntPend) && enable.is_set(inten::IntEn) {
                 return Some((i + 16) as u32);
             }
         }
         None
     }
 
-    /// Signal that an interrupt is finished being handled. In Tock, this should
-    /// be called from the normal main loop (not the interrupt handler). This
+    /// Signal that an interrupt is finished being handled. This
     /// marks the interrupt as no longer pending and re-enables it.
     pub fn complete(&self, index: u32) {
         match index {
@@ -274,27 +273,44 @@ impl Clic {
             _ => {}
         }
     }
+}
 
-    /// Return `true` if there are any pending interrupts in the CLIC, `false`
-    /// otherwise.
-    pub fn has_pending(&self) -> bool {
-        self.next_pending().is_some()
+/// Wait for an interrupt of any level, with interrupts masked.
+///
+/// The kernel executes in the trap handler, and so at the level of the interrupt
+/// that led there. An interrupt of the same level may not wake up the hart then.
+/// This first returns from the trap, to the instruction that follows. That
+/// changes the level to that of what the trap interrupted, which this sets to the
+/// lowest one.
+///
+/// # Safety
+///
+/// Any information in `mcause` and `mepc` is lost. `mstatus::mpp` and
+/// `mstatus::mpie` are set for returning to user mode with interrupts enabled.
+#[cfg(riscv)]
+pub unsafe fn wfi() {
+    // SAFETY: This continues with the next instruction, in the same mode, and
+    // with interrupts masked. The caller doesn't rely on the CSRs this changes.
+    unsafe {
+        core::arch::asm!(
+            "
+    csrw  mcause, zero            // mpil = 0, and mpie = 0
+    li    {tmp}, 0x1800           // MPP = 3: remain in machine mode
+    csrs  mstatus, {tmp}
+    la    {tmp}, 2f
+    csrw  mepc, {tmp}
+    mret                          // MPIE = 1, MPP = 0
+2:
+    wfi
+            ",
+            tmp = out(reg) _,
+            options(nostack)
+        );
     }
 }
 
-/// Helper function to disable a specific interrupt.
-///
-/// This is outside of the `Clic` struct because it has to be called from the
-/// trap handler which does not have a reference to the CLIC object.
-pub unsafe fn disable_interrupt(index: u32) {
-    let regs: &ClicRegisters = &CLIC_BASE;
-
-    match index {
-        3 => regs.clicintie.msip.write(inten::IntEn::CLEAR),
-        7 => regs.clicintie.mtip.write(inten::IntEn::CLEAR),
-        11 => regs.clicintie.meip.write(inten::IntEn::CLEAR),
-        12 => regs.clicintie.csip.write(inten::IntEn::CLEAR),
-        16..=144 => regs.clicintie.localint[(index as usize) - 16].write(inten::IntEn::CLEAR),
-        _ => {}
-    }
+// Mock implementation for tests on Travis-CI.
+#[cfg(not(riscv))]
+pub unsafe fn wfi() {
+    unimplemented!()
 }

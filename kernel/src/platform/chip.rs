@@ -51,17 +51,17 @@ pub trait Chip {
     /// for the kernel's main function to address any safety requirements.
     fn init();
 
-    /// The kernel calls this function to tell the chip to check for all pending
-    /// interrupts and to correctly dispatch them to the peripheral drivers for
-    /// the chip.
+    /// Service a single interrupt.
     ///
-    /// This function should loop internally until all interrupts have been
-    /// handled. It is ok, however, if an interrupt occurs after the last check
-    /// but before this function returns. The kernel will handle this edge case.
-    fn service_pending_interrupts(&self);
+    /// The kernel calls this from [`KernelEntry::interrupt()`].
+    fn service_interrupt(&self, interrupt: u32);
 
-    /// Ask the chip to check if there are any pending interrupts.
-    fn has_pending_interrupts(&self) -> bool;
+    /// Hand control to the kernel, after the board finished its setup.
+    ///
+    /// The kernel executes from exception handlers. This function must arrange
+    /// for those to call the methods of [`KernelEntry`], and then cause
+    /// [`KernelEntry::schedule()`] to be called for the first time.
+    fn run(&self, kernel: &dyn KernelEntry) -> !;
 
     /// Returns a reference to the implementation for the MPU on this chip.
     fn mpu(&self) -> &Self::MPU;
@@ -74,6 +74,18 @@ pub trait Chip {
     /// a low power sleep state. This low power sleep state should allow
     /// interrupts to still be active so that the next interrupt event wakes the
     /// chip and resumes the scheduler.
+    ///
+    /// The kernel calls this from [`KernelEntry::schedule()`], with interrupts
+    /// masked, and then returns [`Next::Sleep`]. Depending on the architecture,
+    /// the CPU sleeps in either place:
+    ///
+    /// - Here. This then returns once an interrupt is pending, without servicing
+    ///   it.
+    /// - After the exception handler returned. This then only chooses how the CPU
+    ///   sleeps.
+    ///
+    /// All memory that the kernel uses must keep its contents. A chip that wakes
+    /// up from a deeper sleep state without them must do so with a reset.
     fn sleep(&self);
 
     /// Run a function in an atomic state w.r.t. to the current core. This
@@ -103,6 +115,83 @@ pub trait Chip {
     /// isn't safe to access during the normal operation of the chip. This
     /// function may only be called from a panic context.
     unsafe fn print_state(this: Option<&Self>, writer: &mut dyn Write);
+}
+
+/// Entry points into the kernel for exception handlers. See [`Chip::run()`].
+///
+/// This is a trait because handlers must get the kernel from a `static`, which
+/// can't be generic, while the type of the kernel depends on the board and the
+/// chip. So architectures store a `dyn KernelEntry`.
+///
+/// No method of this trait may be called while another one is executing. Each
+/// changes state that the others rely on, such as whether the memory protection
+/// is set up for a process. That is why they are `unsafe`. The kernel never
+/// unmasks interrupts itself. It returns instead, and [`Next`] says what the
+/// handler must do then.
+///
+/// The kernel isn't `Sync` either. An architecture must only let the contexts
+/// that call these methods get a reference to the kernel, and not anything that
+/// can preempt them, such as the handler of a fault.
+///
+/// A process is _live_ from when the kernel passes it to
+/// [`UserspaceKernelBoundary::resume_process()`](syscall::UserspaceKernelBoundary::resume_process),
+/// until the first exception after that. The handler of that exception must
+/// save the registers of the process, and tell the kernel that the process
+/// stopped.
+///
+/// If no process is live after `interrupt()` or `process_stopped()`, then
+/// `schedule()` must be called once all pending interrupts are serviced.
+pub trait KernelEntry {
+    /// A hardware interrupt occurred.
+    ///
+    /// `interrupt` is `None` for an interrupt which only exists to stop the
+    /// process, such as that of the scheduler timer.
+    ///
+    /// If a process also made a system call or faulted,
+    /// [`KernelEntry::process_stopped()`] must be called first, as servicing the
+    /// interrupt can restart the process.
+    ///
+    /// No process is live after this returns.
+    ///
+    /// # Safety
+    ///
+    /// Only an exception handler may call this, and only while no other method
+    /// of this trait is executing. If a process was live, the handler must have
+    /// saved its registers.
+    unsafe fn interrupt(&self, interrupt: Option<u32>);
+
+    /// The live process made a system call or faulted.
+    ///
+    /// If the process can continue, it is live again after this returns.
+    ///
+    /// # Safety
+    ///
+    /// Only an exception handler may call this, and only while no other method
+    /// of this trait is executing. A process must have been live when the
+    /// exception occurred, and the handler must have saved its registers.
+    unsafe fn process_stopped(&self);
+
+    /// Do the next thing there is to do: execute one deferred call, choose a
+    /// process to execute, or prepare to sleep.
+    ///
+    /// # Safety
+    ///
+    /// Only an exception handler may call this, and only while no other method
+    /// of this trait is executing, and while no process is live.
+    unsafe fn schedule(&self) -> Next;
+}
+
+/// What an exception handler must do after [`KernelEntry::schedule()`].
+#[must_use]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Next {
+    /// Execute the process that is now live.
+    Process,
+    /// Service all pending interrupts, then call the kernel again.
+    Again,
+    /// Sleep until there is an interrupt, service it, then call the kernel again.
+    /// The kernel already called [`Chip::sleep()`].
+    Sleep,
 }
 
 /// Interface for retrieving the currently executing thread.

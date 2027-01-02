@@ -5,18 +5,21 @@
 use core::fmt::Write;
 use kernel::debug;
 use kernel::hil::time::Freq32KHz;
-use kernel::platform::chip::InterruptService;
-use tock_registers_v0::interfaces::Readable;
+use kernel::platform::chip::{InterruptService, KernelEntry};
+use tock_registers_v0::interfaces::{ReadWriteable, Readable};
 
 use crate::clint;
 use crate::interrupts;
+use rv32i::csr::{CSR, mcause, mstatus::mstatus};
+use rv32i::interrupt_controller::{Clic, InterruptController};
 use rv32i::pmp::{PMPUserMPU, simple::SimplePMP};
+use rv32i::syscall::SysCall;
 
 pub type ArtyExxClint<'a> = sifive::clint::Clint<'a, Freq32KHz>;
 
 pub struct ArtyExx<'a, I: InterruptService + 'a> {
     pmp: PMPUserMPU<2, SimplePMP<4>>,
-    userspace_kernel_boundary: rv32i::syscall::SysCall,
+    userspace_kernel_boundary: SysCall<Clic>,
     clic: rv32i::clic::Clic,
     interrupt_service: &'a I,
 }
@@ -87,7 +90,7 @@ impl<'a, I: InterruptService + 'a> ArtyExx<'a, I> {
 
         Self {
             pmp: PMPUserMPU::new(SimplePMP::new().unwrap()),
-            userspace_kernel_boundary: rv32i::syscall::SysCall::new(),
+            userspace_kernel_boundary: SysCall::new(),
             clic: rv32i::clic::Clic::new(in_use_interrupts),
             interrupt_service,
         }
@@ -100,12 +103,12 @@ impl<'a, I: InterruptService + 'a> ArtyExx<'a, I> {
 
 impl<'a, I: InterruptService + 'a> kernel::platform::chip::Chip for ArtyExx<'a, I> {
     type MPU = PMPUserMPU<2, SimplePMP<4>>;
-    type UserspaceKernelBoundary = rv32i::syscall::SysCall;
+    type UserspaceKernelBoundary = SysCall<Clic>;
     type ThreadIdProvider = rv32i::thread_id::RiscvThreadIdProvider;
 
     fn init() {
         unsafe {
-            configure_trap_handler();
+            Clic::configure_trap_handler();
         }
     }
 
@@ -113,29 +116,27 @@ impl<'a, I: InterruptService + 'a> kernel::platform::chip::Chip for ArtyExx<'a, 
         &self.pmp
     }
 
-    fn userspace_kernel_boundary(&self) -> &rv32i::syscall::SysCall {
+    fn userspace_kernel_boundary(&self) -> &SysCall<Clic> {
         &self.userspace_kernel_boundary
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = self.clic.next_pending() {
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                debug!("unhandled interrupt: {:?}", interrupt);
-            }
-
-            // Mark that we are done with this interrupt and the hardware
-            // can clear it.
-            self.clic.complete(interrupt);
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            debug!("unhandled interrupt: {:?}", interrupt);
         }
+
+        // Mark that we are done with this interrupt and the hardware
+        // can clear it.
+        self.clic.complete(interrupt);
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        self.clic.has_pending()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        rv32i::direct::run::<Clic>(kernel)
     }
 
     fn sleep(&self) {
         unsafe {
-            rv32i::support::wfi();
+            rv32i::clic::wfi();
         }
     }
 
@@ -151,77 +152,19 @@ impl<'a, I: InterruptService + 'a> kernel::platform::chip::Chip for ArtyExx<'a, 
     }
 }
 
-// Setup the function that should run when a trap happens.
-//
-// This needs to be chip specific because how the CLIC works is configured
-// when the trap handler address is specified in mtvec, and that is only
-// valid for platforms with a CLIC.
-#[cfg(all(target_arch = "riscv32", target_os = "none"))]
-pub unsafe fn configure_trap_handler() {
-    use core::arch::asm;
-    asm!(
-        "
-    // The csrw instruction writes a Control and Status Register (CSR)
-    // with a new value.
-    //
-    // CSR 0x305 (mtvec, 'Machine trap-handler base address.') sets the
-    // address of the trap handler. We do not care about its old value,
-    // so we don't bother reading it. We want to enable direct CLIC mode
-    // so we set the second lowest bit.
-    lui  t0, %hi({start_trap})
-    addi t0, t0, %lo({start_trap})
-    ori  t0, t0, 0x02 // Set CLIC direct mode
-    csrw 0x305, t0    // Write the mtvec CSR.
-            ",
-        start_trap = sym rv32i::start_trap,
-        out("t0") _,
-    );
-}
-
-// Mock implementation for tests on Travis-CI.
-#[cfg(not(all(target_arch = "riscv32", target_os = "none")))]
-pub unsafe fn configure_trap_handler() {
-    unimplemented!()
-}
-
 /// Trap handler for board/chip specific code.
 ///
-/// For the arty-e21 this gets called when an interrupt occurs while the chip is
-/// in kernel mode. All we need to do is check which interrupt occurred and
-/// disable it.
+/// For the arty-e21 this gets called when an interrupt occurs before
+/// `Chip::run()`, or when the kernel faults.
 #[export_name = "start_trap_rust_from_kernel"]
 pub extern "C" fn start_trap_rust() {
-    let mcause = rv32i::csr::CSR.mcause.extract();
-
-    match rv32i::csr::mcause::Trap::from(mcause) {
-        rv32i::csr::mcause::Trap::Interrupt(_interrupt) => {
-            // Since we are using the CLIC, the hardware includes the interrupt
-            // index in the mcause register. The interrupt number is the lowest
-            // 8 bits.
-            let interrupt_index = mcause.read(rv32i::csr::mcause::mcause::reason) & 0xFF;
-            unsafe {
-                rv32i::clic::disable_interrupt(interrupt_index as u32);
-            }
-        }
-
-        rv32i::csr::mcause::Trap::Exception(_exception) => {
-            // Otherwise, the kernel encountered a fault...so panic!()?
-            panic!("kernel exception");
-        }
-    }
-}
-
-/// Function that gets called if an interrupt occurs while an app was running.
-///
-/// mcause is passed in, and this function should correctly handle disabling the
-/// interrupt that fired so that it does not trigger again.
-#[export_name = "_disable_interrupt_trap_rust_from_app"]
-pub extern "C" fn disable_interrupt_trap_handler(mcause: u32) {
-    // The interrupt number is then the lowest 8
-    // bits.
-    let interrupt_index = mcause & 0xFF;
-    unsafe {
-        rv32i::clic::disable_interrupt(interrupt_index);
+    if CSR.mcause.is_set(mcause::mcause::is_interrupt) {
+        // Mask interrupts, so that this one remains pending until `Chip::run()`.
+        // The trap handler restores `mie` from this when it returns.
+        CSR.mstatus.modify(mstatus::mpie::CLEAR);
+    } else {
+        // The kernel encountered a fault...so panic!()?
+        panic!("kernel exception");
     }
 }
 

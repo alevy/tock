@@ -3,12 +3,21 @@
 // Copyright Tock Contributors 2022.
 
 //! Generic support for all Cortex-M platforms.
+//!
+//! # Interrupts and Context Switches
+//!
+//! After initialization, the Tock kernel only executes in exception handlers, and
+//! thread mode only executes processes. See [`direct`] for how that works.
+//!
+//! Until then, the kernel executes in thread mode with interrupts masked
+//! (`PRIMASK` is set), from [`initialize_ram_jump_to_main`] to `Chip::run()`.
 
 #![no_std]
 
 use core::fmt::Write;
 
 pub mod dcb;
+pub mod direct;
 pub mod dma_fence;
 pub mod dwt;
 pub mod mpu;
@@ -53,51 +62,29 @@ pub mod thread_id;
 //   perform more aggressive inlining, especially if more device-specific
 //   proper Rust functions (non hardware-exposed symbols, i.e. not fault or
 //   interrupt handlers) were to be added.
-//
-// - Most importantly, this avoid ambiguity with respect to a compiler fence
-//   being inserted by the compiler around calls to switch_to_user. The asm!
-//   macro in that function call will cause Rust to emit a compiler fence given
-//   the nomem option is not passed, but the opaque extern "C" function call
-//   obscured that code path. While this is probably fine and Rust is obliged
-//   to generate a compiler fence when switching to C code, having a traceable
-//   code path for Rust to the asm! macro will remove any remaining ambiguity
-//   and allow us to argue against requiring volatile accesses to userspace
-//   memory(during context switches). See tock/tock#2582 for further discussion
-//   of this issue.
 pub trait CortexMVariant {
-    /// All ISRs not caught by a more specific handler are caught by this
-    /// handler. This must ensure the interrupt is disabled (per Tock's
-    /// interrupt model) and then as quickly as possible resume the main thread
-    /// (i.e. leave the interrupt context). The interrupt will be marked as
-    /// pending and handled when the scheduler checks if there are any pending
-    /// interrupts.
+    /// Handler of all interrupts.
     ///
-    /// If the ISR is called while an app is running, this will switch control
-    /// to the kernel.
+    /// This calls `Chip::service_interrupt()`. If it interrupted a process, the
+    /// kernel then decides what to execute next.
     const GENERIC_ISR: unsafe extern "C" fn();
 
-    /// The `systick_handler` is called when the systick interrupt occurs,
-    /// signaling that an application executed for longer than its timeslice.
-    /// This interrupt handler is no longer responsible for signaling to the
-    /// kernel thread that an interrupt has occurred, but is slightly more
-    /// efficient than the `generic_isr` handler on account of not needing to
-    /// mark the interrupt as pending.
+    /// Handler of SysTick, which signals that a process executed for longer than
+    /// its timeslice.
     const SYSTICK_HANDLER: unsafe extern "C" fn();
 
-    /// This is called after a `svc` instruction, both when switching to
-    /// userspace and when userspace makes a system call.
+    /// Handler of the `svc` instruction, which processes use for system calls.
     const SVC_HANDLER: unsafe extern "C" fn();
+
+    /// Handler of PendSV, which executes the kernel until there is a process to
+    /// execute, and then switches to that.
+    ///
+    /// The vector table must use this, as `Chip::run()` and the other handlers
+    /// set PendSV to pending.
+    const PENDSV_HANDLER: unsafe extern "C" fn();
 
     /// Hard fault handler.
     const HARD_FAULT_HANDLER: unsafe extern "C" fn();
-
-    /// Assembly function called from `UserspaceKernelBoundary` to switch to an
-    /// an application. This handles storing and restoring application state
-    /// before and after the switch.
-    unsafe fn switch_to_user(
-        user_stack: *const usize,
-        process_regs: &mut [usize; 8],
-    ) -> *const usize;
 
     /// Format and display architecture-specific state useful for debugging.
     ///
@@ -169,6 +156,10 @@ pub unsafe extern "C" fn initialize_ram_jump_to_main() {
     use core::arch::naked_asm;
     naked_asm!(
         "
+    // The kernel executes with interrupts masked, until it only executes in
+    // exception handlers. See the documentation of this crate.
+    cpsid i
+
     // Start by initializing .bss memory. The Tock linker script defines
     // `_szero` and `_ezero` to mark the .bss segment.
     ldr r0, =_szero     // r0 = first address of .bss
@@ -214,7 +205,7 @@ pub unsafe extern "C" fn initialize_ram_jump_to_main() {
 }
 
 pub fn print_cortexm_state(writer: &mut dyn Write) {
-    let (_ccr, cfsr, hfsr, mmfar, bfar) = crate::syscall::get_global_scb_registers();
+    let [_ccr, cfsr, hfsr, mmfar, bfar] = crate::syscall::app_fault_status();
 
     let iaccviol = (cfsr & 0x01) == 0x01;
     let daccviol = (cfsr & 0x02) == 0x02;

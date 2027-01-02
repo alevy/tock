@@ -4,7 +4,8 @@
 
 #![no_std]
 
-use cortexm4f::{CortexM4F, CortexMVariant};
+use cortexm4f::CortexM4F;
+use cortexm4f::CortexMVariant;
 
 pub use stm32f4xx::{
     adc, can, chip, clocks, dac, dbg, dma, exti, flash, gpio, nvic, rcc, spi, syscfg, tim2, trng,

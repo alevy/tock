@@ -5,9 +5,9 @@
 //! Chip trait setup.
 
 use core::fmt::Write;
-use cortexm4f::{CortexM4F, CortexMVariant};
-use kernel::platform::chip::Chip;
-use kernel::platform::chip::InterruptService;
+use cortexm4f::CortexM4F;
+use cortexm4f::CortexMVariant;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 pub struct Apollo3<I: InterruptService + 'static> {
     mpu: cortexm4f::mpu::MPU,
@@ -24,6 +24,17 @@ impl<I: InterruptService + 'static> Apollo3<I> {
             mpu,
             userspace_kernel_boundary: cortexm4f::syscall::SysCall::new(),
             interrupt_service,
+        }
+    }
+
+    /// Service all pending interrupts, without unmasking them.
+    ///
+    /// This is for tests that a board runs before it calls [`Chip::run()`],
+    /// while interrupts are still masked.
+    pub fn poll_interrupts(&self) {
+        while let Some(interrupt) = cortexm4f::nvic::next_pending() {
+            self.service_interrupt(interrupt);
+            cortexm4f::nvic::Nvic::new(interrupt).clear_pending();
         }
     }
 }
@@ -124,20 +135,14 @@ impl<I: InterruptService + 'static> Chip for Apollo3<I> {
         cortexm4f::nvic::enable_all();
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = cortexm4f::nvic::next_pending() {
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt, {}", interrupt);
-            }
-
-            let n = cortexm4f::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm4f::nvic::has_pending()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm4f::direct::run(kernel)
     }
 
     fn mpu(&self) -> &cortexm4f::mpu::MPU {
@@ -149,9 +154,9 @@ impl<I: InterruptService + 'static> Chip for Apollo3<I> {
     }
 
     fn sleep(&self) {
+        // The CPU sleeps once the handler of the kernel returned.
         let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
         cortexm4f::scb::set_sleepdeep(&cap);
-        cortexm4f::support::wfi(&cap);
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

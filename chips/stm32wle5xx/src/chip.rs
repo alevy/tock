@@ -5,9 +5,9 @@
 //! Chip trait setup.
 
 use core::fmt::Write;
-use cortexm4::{CortexM4, CortexMVariant};
-use kernel::platform::chip::Chip;
-use kernel::platform::chip::InterruptService;
+use cortexm4::CortexM4;
+use cortexm4::CortexMVariant;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 use crate::chip_specific::chip_specs::ChipSpecs as ChipSpecsTrait;
 use crate::nvic;
@@ -122,47 +122,14 @@ impl<'a, I: InterruptService + 'a> Chip for Stm32wle5xx<'a, I> {
         cortexm4::nvic::enable_all();
     }
 
-    fn service_pending_interrupts(&self) {
-        // We have a bit of a hacky solution here to deal with a peculiarity of the
-        // stm32wle5xx's built in subghz radio (SX126x). The subghz radio
-        // feeds directly into nvic which means we cannot configure it to
-        // be rising edge triggered. To clear this interrupt, we must clear
-        // the interrupt source on the internal SX126x radio via a SPI write
-        // over the internal spi bus. This means that we need to mask this interrupt
-        // here to prevent being stuck in the `service_pending_interrupts` loop.
-        // After servicing all other pending interrupts, we then check if the subghz
-        // radio interrupt is asserted (see comments in subghz_radio.rs for details
-        // of handling).
-        loop {
-            if let Some(interrupt) =
-                cortexm4::nvic::next_pending_with_mask((0, 1u128 << crate::nvic::RADIO_IRQ))
-            {
-                if !self.interrupt_service.service_interrupt(interrupt) {
-                    panic!("unhandled interrupt {}", interrupt);
-                }
-
-                let n = cortexm4::nvic::Nvic::new(interrupt);
-                n.clear_pending();
-                n.enable();
-            } else {
-                if let Some(radio_interrupt) = cortexm4::nvic::next_pending_with_mask((
-                    u128::MAX,
-                    !(1u128 << crate::nvic::RADIO_IRQ),
-                )) {
-                    // check to confirm we masked properly
-                    assert_eq!(radio_interrupt, crate::nvic::RADIO_IRQ);
-                    self.interrupt_service.service_interrupt(radio_interrupt);
-                    let n = cortexm4::nvic::Nvic::new(radio_interrupt);
-                    n.clear_pending();
-                    n.enable();
-                }
-                break;
-            }
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm4::nvic::has_pending_with_mask((0, 1u128 << crate::nvic::RADIO_IRQ))
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm4::direct::run(kernel)
     }
 
     fn mpu(&self) -> &cortexm4::mpu::MPU {
@@ -181,9 +148,9 @@ impl<'a, I: InterruptService + 'a> Chip for Stm32wle5xx<'a, I> {
     }
 
     fn sleep(&self) {
+        // The CPU sleeps once the handler of the kernel returned.
         let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
         cortexm4::scb::unset_sleepdeep(&cap);
-        cortexm4::support::wfi(&cap);
     }
 
     unsafe fn print_state(_this: Option<&Self>, write: &mut dyn Write) {

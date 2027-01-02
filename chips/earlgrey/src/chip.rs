@@ -7,8 +7,10 @@
 use core::fmt::{Display, Write};
 use core::marker::PhantomData;
 use core::ptr::addr_of;
-use kernel::platform::chip::{Chip, InterruptService};
-use rv32i::csr::{CSR, mcause, mie::mie, mtvec::mtvec};
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
+use rv32i::csr::{CSR, mcause, mie::mie, mip::mip, mstatus::mstatus, mtvec::mtvec};
+use rv32i::direct::trap_handler_vectored;
+use rv32i::interrupt_controller::Clint;
 use rv32i::pmp::{PMPUserMPU, TORUserPMP};
 use rv32i::syscall::SysCall;
 use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
@@ -169,55 +171,54 @@ impl<
         self.plic.enable_all();
     }
 
-    unsafe fn handle_plic_interrupts(&self) {
-        while let Some(interrupt) = self.plic.get_saved_interrupts() {
-            match interrupt {
-                interrupts::PWRMGRAONWAKEUP => {
-                    self.pwrmgr.handle_interrupt();
-                    self.check_until_true_or_interrupt(
-                        || self.pwrmgr.check_clock_propagation(),
-                        None,
-                    );
-                }
-                interrupts::RVTIMERTIMEREXPIRED0_0 => self.timer.service_interrupt(),
-                _ => {
-                    if interrupt >= interrupts::HMAC_HMACDONE
-                        && interrupt <= interrupts::HMAC_HMACERR
-                    {
-                        // Claim the interrupt before we handle it.
-                        // Currently the interrupt has been claimed but not completed.
-                        // This means that if the interrupt re-asserts we will loose the
-                        // re-assertion. Generally this isn't a problem, but some of the
-                        // interrupt handlers expect that interrupts could occur.
-                        // For example the HMAC interrupt handler will write data to the
-                        // HMAC buffer. We then rely on an interrupt triggering when that
-                        // buffer becomes empty. This can happen while we are still in the
-                        // interrupt handler. To ensure we don't loose the interrupt we
-                        // claim it here.
-                        // In order to stop an interrupt loop, we first disable the
-                        // interrupt. `service_pending_interrupts()` will re-enable
-                        // interrupts once they are all handled.
-                        self.with_interrupts_disabled(|| {
-                            // Safe as interrupts are disabled
-                            self.plic.disable(interrupt);
-                            self.plic.complete(interrupt);
-                        });
-                    }
-                    if !self.plic_interrupt_service.service_interrupt(interrupt) {
-                        panic!("Unknown interrupt: {}", interrupt);
-                    }
-                }
-            }
+    /// Service all pending interrupts, without unmasking them.
+    ///
+    /// This is for tests that a board runs before it calls [`Chip::run()`],
+    /// while interrupts are still masked.
+    pub fn poll_interrupts(&self) {
+        while self.has_pending_interrupts() {
+            self.service_interrupt(MACHINE_EXTERNAL);
+        }
+    }
 
-            match interrupt {
-                interrupts::HMAC_HMACDONE..=interrupts::HMAC_HMACERR => {}
-                _ => {
-                    self.with_interrupts_disabled(|| {
-                        self.plic.complete(interrupt);
-                    });
-                }
+    /// Service an interrupt that was claimed from the PLIC, and complete it.
+    fn handle_plic_interrupt(&self, interrupt: u32) {
+        match interrupt {
+            interrupts::PWRMGRAONWAKEUP => {
+                self.pwrmgr.handle_interrupt();
+                self.check_until_true_or_interrupt(|| self.pwrmgr.check_clock_propagation(), None);
+                self.plic.complete(interrupt);
+            }
+            interrupts::RVTIMERTIMEREXPIRED0_0 => {
+                self.timer.service_interrupt();
+                self.plic.complete(interrupt);
+            }
+            interrupts::HMAC_HMACDONE..=interrupts::HMAC_HMACERR => {
+                // Complete the interrupt before we handle it. The PLIC doesn't
+                // notice if an interrupt asserts again before it is completed.
+                // The HMAC interrupt handler writes data to the HMAC buffer, and
+                // relies on an interrupt when that buffer becomes empty. This
+                // can happen while we are still in the interrupt handler.
+                self.plic.complete(interrupt);
+                self.service_peripheral_interrupt(interrupt);
+            }
+            _ => {
+                self.service_peripheral_interrupt(interrupt);
+                self.plic.complete(interrupt);
             }
         }
+    }
+
+    fn service_peripheral_interrupt(&self, interrupt: u32) {
+        if !self.plic_interrupt_service.service_interrupt(interrupt) {
+            panic!("Unknown interrupt: {}", interrupt);
+        }
+    }
+
+    /// Whether the PLIC has a pending interrupt.
+    fn has_pending_interrupts(&self) -> bool {
+        // The timer interrupt is also an interrupt of the PLIC.
+        CSR.mip.is_set(mip::mext)
     }
 
     /// Run a function in an interruptable loop.
@@ -254,6 +255,9 @@ impl<
     }
 }
 
+/// Exception code of the machine external interrupt, which is that of the PLIC.
+const MACHINE_EXTERNAL: u32 = 11;
+
 impl<
     'a,
     const MPU_REGIONS: usize,
@@ -261,7 +265,7 @@ impl<
     CFG: EarlGreyConfig,
     PINMUX: EarlGreyPinmuxConfig,
     PMP: TORUserPMP<{ MPU_REGIONS }> + Display + 'static,
-> kernel::platform::chip::Chip for EarlGrey<'a, MPU_REGIONS, I, CFG, PINMUX, PMP>
+> Chip for EarlGrey<'a, MPU_REGIONS, I, CFG, PINMUX, PMP>
 {
     type MPU = PMPUserMPU<MPU_REGIONS, PMP>;
     type UserspaceKernelBoundary = SysCall;
@@ -277,27 +281,22 @@ impl<
         &self.userspace_kernel_boundary
     }
 
-    fn service_pending_interrupts(&self) {
-        loop {
-            if self.plic.get_saved_interrupts().is_some() {
-                unsafe {
-                    self.handle_plic_interrupts();
+    fn service_interrupt(&self, interrupt: u32) {
+        match interrupt {
+            MACHINE_EXTERNAL => {
+                // Claiming the interrupt also clears that it is pending.
+                if let Some(interrupt) = self.plic.next_pending() {
+                    self.handle_plic_interrupt(interrupt);
                 }
             }
-
-            if self.plic.get_saved_interrupts().is_none() {
-                break;
-            }
+            _ => panic!("unexpected interrupt {}", interrupt),
         }
-
-        // Re-enable all MIE interrupts that we care about. Since we looped
-        // until we handled them all, we can re-enable all of them.
-        CSR.mie.modify(mie::mext::SET + mie::mtimer::CLEAR);
-        self.plic.enable_all();
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        self.plic.get_saved_interrupts().is_some()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        CSR.mie
+            .write(mie::mext::SET + mie::mtimer::CLEAR + mie::msoft::CLEAR);
+        rv32i::direct::run::<Clint>(kernel)
     }
 
     fn sleep(&self) {
@@ -353,59 +352,26 @@ fn handle_exception(exception: mcause::Exception) {
     }
 }
 
-unsafe fn handle_interrupt(intr: mcause::Interrupt) {
-    match intr {
-        mcause::Interrupt::UserSoft
-        | mcause::Interrupt::UserTimer
-        | mcause::Interrupt::UserExternal => {
-            panic!("unexpected user-mode interrupt");
+/// Handle an interrupt that occurs before `Chip::run()`.
+///
+/// This masks interrupts, so that they remain pending until then.
+fn handle_interrupt(interrupt: mcause::Interrupt) {
+    match interrupt {
+        mcause::Interrupt::MachineSoft
+        | mcause::Interrupt::MachineTimer
+        | mcause::Interrupt::MachineExternal => {
+            // The trap handler restores `mie` from this when it returns.
+            CSR.mstatus.modify(mstatus::mpie::CLEAR);
         }
-        mcause::Interrupt::SupervisorExternal
-        | mcause::Interrupt::SupervisorTimer
-        | mcause::Interrupt::SupervisorSoft => {
-            panic!("unexpected supervisor-mode interrupt");
-        }
-
-        mcause::Interrupt::MachineSoft => {
-            CSR.mie.modify(mie::msoft::CLEAR);
-        }
-        mcause::Interrupt::MachineTimer => {
-            CSR.mie.modify(mie::mtimer::CLEAR);
-        }
-        mcause::Interrupt::MachineExternal => {
-            // We received an interrupt, disable interrupts while we handle them
-            CSR.mie.modify(mie::mext::CLEAR);
-
-            // Claim the interrupt, unwrap() as we know an interrupt exists
-            // Once claimed this interrupt won't fire until it's completed
-            // NOTE: The interrupt is no longer pending in the PLIC
-            loop {
-                let interrupt = (*addr_of!(PLIC)).next_pending();
-
-                match interrupt {
-                    Some(irq) => {
-                        // Safe as interrupts are disabled
-                        (*addr_of!(PLIC)).save_interrupt(irq);
-                    }
-                    None => {
-                        // Enable generic interrupts
-                        CSR.mie.modify(mie::mext::SET);
-                        break;
-                    }
-                }
-            }
-        }
-
-        mcause::Interrupt::Unknown(_) => {
-            panic!("interrupt of unknown cause");
-        }
+        // This includes the NMI, which can't be masked, and may occur at any time.
+        _ => panic!("unexpected interrupt: {:#x}", CSR.mcause.get()),
     }
 }
 
 /// Trap handler for board/chip specific code.
 ///
-/// For the Ibex this gets called when an interrupt occurs while the chip is
-/// in kernel mode.
+/// For the Ibex this gets called when an interrupt occurs before
+/// `Chip::run()`, or when the kernel faults.
 #[export_name = "start_trap_rust_from_kernel"]
 pub unsafe extern "C" fn start_trap_rust() {
     match mcause::Trap::from(CSR.mcause.extract()) {
@@ -418,102 +384,17 @@ pub unsafe extern "C" fn start_trap_rust() {
     }
 }
 
-/// Function that gets called if an interrupt occurs while an app was running.
-///
-/// mcause is passed in, and this function should correctly handle disabling the
-/// interrupt that fired so that it does not trigger again.
-#[export_name = "_disable_interrupt_trap_rust_from_app"]
-pub unsafe extern "C" fn disable_interrupt_trap_handler(mcause_val: u32) {
-    match mcause::Trap::from(mcause_val as usize) {
-        mcause::Trap::Interrupt(interrupt) => {
-            handle_interrupt(interrupt);
-        }
-        _ => {
-            panic!("unexpected non-interrupt\n");
-        }
-    }
-}
-
 pub unsafe fn configure_trap_handler() {
     // The common start_trap handler uses mscratch to determine
     // whether we are executing kernel or process code. Set to `0` to
     // indicate we're in the kernel right now.
     CSR.mscratch.set(0);
 
-    // The Ibex CPU does not support non-vectored trap entries.
+    // The Ibex CPU does not support non-vectored trap entries. The NMI has interrupt
+    // ID 31, so the vector table covers it.
     CSR.mtvec.write(
-        mtvec::trap_addr.val(earlgrey_start_trap_vectored as extern "C" fn() -> ! as usize >> 2)
+        mtvec::trap_addr.val(trap_handler_vectored::<Clint> as *const () as usize >> 2)
             + mtvec::mode::Vectored,
-    );
-}
-
-// Mock implementation for crate tests that does not include the section
-// specifier, as the test will not use our linker script, and the host
-// compilation environment may not allow the section name.
-#[cfg(not(all(target_arch = "riscv32", target_os = "none")))]
-pub extern "C" fn earlgrey_start_trap_vectored() -> ! {
-    use core::hint::unreachable_unchecked;
-    unsafe {
-        unreachable_unchecked();
-    }
-}
-
-#[cfg(all(target_arch = "riscv32", target_os = "none"))]
-// Only apply the `link_section` attribute when actually targeting bare-metal
-// RISC-V (`target_os = "none"`). Non-bare-metal object formats (Mach-O, PE,
-// ...) reject a bare section name like this, yielding errors such as:
-// `mach-o section specifier requires a segment and section separated by a
-// comma`.
-#[cfg_attr(
-    all(target_arch = "riscv32", target_os = "none"),
-    link_section = ".riscv.trap_vectored"
-)]
-#[unsafe(naked)]
-pub extern "C" fn earlgrey_start_trap_vectored() -> ! {
-    use core::arch::naked_asm;
-    // According to the Ibex user manual:
-    // [NMI] has interrupt ID 31, i.e., it has the highest priority of all
-    // interrupts and the core jumps to the trap-handler base address (in
-    // mtvec) plus 0x7C to handle the NMI.
-    //
-    // Below are 32 (non-compressed) jumps to cover the entire possible
-    // range of vectored traps.
-    naked_asm!(
-        "
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-    j {start_trap}
-        ",
-        start_trap = sym rv32i::start_trap,
     );
 }
 

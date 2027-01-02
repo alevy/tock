@@ -26,7 +26,6 @@ use core::num::NonZeroU32;
 
 use kernel::collections::list::{List, ListLink, ListNode};
 use kernel::hil::time::{self, ConvertTicks, Ticks};
-use kernel::platform::chip::Chip;
 use kernel::process::ProcessSlot;
 use kernel::process::StoppedExecutingReason;
 use kernel::scheduler::{Scheduler, SchedulingDecision};
@@ -128,7 +127,7 @@ impl<'a, A: 'static + time::Alarm<'static>> MLFQSched<'a, A> {
     }
 }
 
-impl<A: 'static + time::Alarm<'static>, C: Chip> Scheduler<C> for MLFQSched<'_, A> {
+impl<A: 'static + time::Alarm<'static>> Scheduler for MLFQSched<'_, A> {
     fn next(&self) -> SchedulingDecision {
         let now = self.alarm.now();
         let next_reset = self.next_reset.get();

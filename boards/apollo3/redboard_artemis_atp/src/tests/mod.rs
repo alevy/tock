@@ -3,7 +3,6 @@
 // Copyright Tock Contributors 2022.
 
 use crate::BOARD;
-use crate::NUM_PROCS;
 use crate::PANIC_RESOURCES;
 use crate::PLATFORM;
 use kernel::capabilities;
@@ -15,15 +14,12 @@ fn run_kernel_op(loops: usize) {
 
     let board = *BOARD.get().unwrap();
     let platform = *PLATFORM.get().unwrap();
+    let chip = PANIC_RESOURCES.get().and_then(|pr| pr.chip.get()).unwrap();
 
     for _i in 0..loops {
-        board.kernel_loop_operation(
-            platform,
-            PANIC_RESOURCES.get().and_then(|pr| pr.chip.get()).unwrap(),
-            None::<&kernel::ipc::IPC<{ NUM_PROCS as u8 }>>,
-            true,
-            &main_loop_cap,
-        );
+        // Interrupts remain masked, as the kernel isn't running.
+        chip.poll_interrupts();
+        board.execute_kernel_work(platform, &main_loop_cap);
     }
 }
 

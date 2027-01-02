@@ -7,7 +7,8 @@
 // and requires a deeper recursion limit than the default to fully expand.
 #![recursion_limit = "512"]
 
-use cortexm33::{CortexM33, CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
+use cortexm33::CortexM33;
+use cortexm33::{CortexMVariant, initialize_ram_jump_to_main, unhandled_interrupt};
 
 pub mod chip;
 pub mod clocks;
@@ -78,7 +79,7 @@ pub static LPC55_IMAGE_HEADER: Lpc55ImageHeader = Lpc55ImageHeader {
     offset_to_specific_header: 0,
     exception_handlers_11_12: [CortexM33::SVC_HANDLER, unhandled_interrupt],
     image_execution_address: Some(unhandled_interrupt),
-    exception_handlers_14_15: [unhandled_interrupt, CortexM33::SYSTICK_HANDLER],
+    exception_handlers_14_15: [CortexM33::PENDSV_HANDLER, CortexM33::SYSTICK_HANDLER],
 };
 
 #[cfg_attr(all(target_arch = "arm", target_os = "none"), link_section = ".irqs")]

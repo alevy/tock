@@ -9,6 +9,7 @@ authors.workspace = true
 edition = "2024"
 
 [dependencies]
+kernel = { path = "../../kernel" }
 cortexm = { path = "../cortex-m" }
 
 [lints]

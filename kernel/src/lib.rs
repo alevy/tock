@@ -53,13 +53,13 @@
 //!    `pub(crate)`.
 //!
 //!    In some cases, more sensitive core kernel interfaces must be exposed. For
-//!    example, the kernel exposes a function for starting the main scheduling
-//!    loop in the kernel. Since board crates must be able to start this loop
-//!    after all initialization is finished, the kernel loop function must be
-//!    exposed and marked `pub`. However, this interface is not generally safe
-//!    to use, since starting the loop a second time would compromise the
-//!    stability of the overall system. It's also not necessarily memory unsafe
-//!    to call the start loop function again, so we do not mark it as `unsafe`.
+//!    example, the kernel exposes a function for handing control to the kernel,
+//!    [`Kernel::kernel_loop()`]. Since board crates must be able to do this
+//!    after all initialization is finished, the function must be exposed and
+//!    marked `pub`. However, this interface is not generally safe to use, since
+//!    starting the kernel a second time would compromise the stability of the
+//!    overall system. It's also not necessarily memory unsafe to call the
+//!    function again, so we do not mark it as `unsafe`.
 //!    Instead, we require that the caller hold a `Capability` to call the
 //!    public but sensitive functions. More information is in `capabilities.rs`.
 //!    This allows the kernel crate to still expose functions as public while

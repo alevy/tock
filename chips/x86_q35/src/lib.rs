@@ -18,7 +18,6 @@ mod chip;
 pub use chip::{Pc, PcDefaultPeripherals};
 
 mod cmd_fifo;
-mod interrupts;
 
 pub mod pic;
 

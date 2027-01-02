@@ -414,6 +414,12 @@ impl<F: SysTickFrequency, const EXTERNAL_CLOCK: bool>
         );
     }
 
+    fn pause(&self) {
+        // Clearing ENABLE keeps the current value. This is a plain write as
+        // reading the register clears COUNTFLAG.
+        SYSTICK_BASE.syst_csr.write(Self::CLOCK_SOURCE);
+    }
+
     fn disarm(&self) {
         // We really just need to set the TICKINT bit here, but can't `modify()`
         // because readying the CSR register will throw away evidence of

@@ -35,7 +35,7 @@ pub trait KernelResources<C: Chip> {
     type ContextSwitchCallback: ContextSwitchCallback;
 
     /// The implementation of the scheduling algorithm the kernel will use.
-    type Scheduler: Scheduler<C>;
+    type Scheduler: Scheduler;
 
     /// The implementation of the timer used to create the timeslices provided
     /// to applications.

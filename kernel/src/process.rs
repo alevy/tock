@@ -290,8 +290,7 @@ impl core::fmt::Display for ShortId {
     }
 }
 
-/// Enum used to inform scheduler why a process stopped executing (aka why
-/// `do_process()` returned).
+/// Enum used to inform scheduler why a process stopped executing.
 ///
 /// This is publicly exported to allow for schedulers implemented outside of the
 /// kernel crate.
@@ -830,16 +829,21 @@ pub trait Process {
     /// the process will not run again).
     fn set_process_function(&self, callback: FunctionCall);
 
-    /// Context switch to a specific process.
+    /// Arrange for this process to execute once the current exception handler
+    /// returns.
     ///
-    /// This will return `None` if the process is inactive and cannot be
+    /// This will return `Err(())` if the process is inactive and cannot be
     /// switched to.
     ///
     /// # Safety
     ///
     /// The caller must ensure the MPU is properly configured for the process
     /// being switched to.
-    unsafe fn switch_to(&self) -> Option<syscall::ContextSwitchReason>;
+    unsafe fn resume_from_handler(&self) -> Result<(), ()>;
+
+    /// Determine why this process stopped, after it was resumed with
+    /// [`Process::resume_from_handler()`].
+    fn stopped_in_handler(&self) -> Option<syscall::ContextSwitchReason>;
 
     /// Return process state information related to the location in memory of
     /// various process data structures.

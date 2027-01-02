@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright OxidOS Automotive 2025 SRL.
 
-use kernel::platform::chip::Chip;
-use kernel::platform::chip::InterruptService;
+use kernel::platform::chip::{Chip, InterruptService, KernelEntry};
 
 use crate::{cpuss, gpio, hsiom, peri, scb, srss, tcpwm};
-use cortexm0p::{CortexM0P, CortexMVariant};
+use cortexm0p::CortexM0P;
+use cortexm0p::CortexMVariant;
 
 pub struct Psoc62xa<'a, I: InterruptService + 'a> {
     mpu: cortexm0p::mpu::MPU,
@@ -42,8 +42,7 @@ impl<I: InterruptService> Chip for Psoc62xa<'_, I> {
     }
 
     fn sleep(&self) {
-        let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
-        cortexm0p::support::wfi(&cap);
+        // The CPU sleeps once the handler of the kernel returned.
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R
@@ -61,24 +60,14 @@ impl<I: InterruptService> Chip for Psoc62xa<'_, I> {
         &self.userspace_kernel_boundary
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        cortexm0p::nvic::has_pending()
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
+        }
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = cortexm0p::nvic::next_pending() {
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt {}", interrupt);
-            }
-            let n = cortexm0p::nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
-        }
-        while let Some(interrupt) = cortexm0p::nvic::next_pending() {
-            let nvic = cortexm0p::nvic::Nvic::new(interrupt);
-            nvic.clear_pending();
-            nvic.enable();
-        }
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm0p::direct::run(kernel)
     }
 }
 

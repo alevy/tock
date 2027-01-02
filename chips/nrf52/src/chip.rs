@@ -5,8 +5,9 @@
 //! Top-level chip definition for the nRF52 microcontroller.
 
 use core::fmt::Write;
-use cortexm4f::{CortexM4F, CortexMVariant, nvic};
-use kernel::platform::chip::InterruptService;
+use cortexm4f::CortexM4F;
+use cortexm4f::{CortexMVariant, nvic};
+use kernel::platform::chip::{InterruptService, KernelEntry};
 use kernel::utilities::StaticRef;
 
 //
@@ -227,24 +228,18 @@ impl<'a, I: InterruptService + 'a> kernel::platform::chip::Chip for NRF52<'a, I>
         &self.userspace_kernel_boundary
     }
 
-    fn service_pending_interrupts(&self) {
-        while let Some(interrupt) = nvic::next_pending() {
-            if !self.interrupt_service.service_interrupt(interrupt) {
-                panic!("unhandled interrupt {}", interrupt);
-            }
-            let n = nvic::Nvic::new(interrupt);
-            n.clear_pending();
-            n.enable();
+    fn service_interrupt(&self, interrupt: u32) {
+        if !self.interrupt_service.service_interrupt(interrupt) {
+            panic!("unhandled interrupt {}", interrupt);
         }
     }
 
-    fn has_pending_interrupts(&self) -> bool {
-        nvic::has_pending()
+    fn run(&self, kernel: &dyn KernelEntry) -> ! {
+        cortexm4f::direct::run(kernel)
     }
 
     fn sleep(&self) {
-        let cap = kernel::create_capability!(kernel::capabilities::CpuStateControlCapability);
-        cortexm4f::support::wfi(&cap);
+        // The CPU sleeps once the handler of the kernel returned.
     }
 
     fn with_interrupts_disabled<F, R>(&self, f: F) -> R

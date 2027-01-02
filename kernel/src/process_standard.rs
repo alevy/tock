@@ -1560,38 +1560,43 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
         }
     }
 
-    unsafe fn switch_to(&self) -> Option<syscall::ContextSwitchReason> {
-        // Cannot switch to an invalid process
-        if !self.is_running() {
-            return None;
-        }
+    unsafe fn resume_from_handler(&self) -> Result<(), ()> {
+        self.stored_state.map_or(Err(()), |stored_state| {
+            // SAFETY: The caller ensures that the MPU is configured. The stored
+            // state is part of the process's memory, which remains allocated.
+            // The kernel only accesses it from exception handlers, and each of
+            // those first notes that the process stopped.
+            unsafe {
+                self.chip
+                    .userspace_kernel_boundary()
+                    .resume_process(stored_state);
+            }
+            Ok(())
+        })
+    }
 
-        let (switch_reason, stack_pointer) =
-            self.stored_state.map_or((None, None), |stored_state| {
-                // Switch to the process.
-                //
-                // SAFETY: We guarantee that the memory pointers we pass are valid,
-                // ensuring this context switch is safe. We know this because we use
-                // the start of process memory and the current `app_break`, and that
-                // range is accessible to the process. Therefore we encapsulate the
-                // `unsafe`. Also, the safety requirements for `switch_to` ensure
-                // the MPU is correctly configured.
-                unsafe {
-                    let (switch_reason, optional_stack_pointer) = self
-                        .chip
-                        .userspace_kernel_boundary()
-                        .switch_to_process(self.mem_start(), self.app_break.get(), stored_state);
-                    (Some(switch_reason), optional_stack_pointer)
-                }
-            });
+    fn stopped_in_handler(&self) -> Option<syscall::ContextSwitchReason> {
+        // The reason is large. Only move it once, as this is part of every system
+        // call.
+        self.stored_state.map(|stored_state| {
+            // SAFETY: We pass the start of process memory and the current
+            // `app_break`, and that range is accessible to the process.
+            let (switch_reason, stack_pointer) = unsafe {
+                self.chip.userspace_kernel_boundary().process_stopped(
+                    self.mem_start(),
+                    self.app_break.get(),
+                    stored_state,
+                )
+            };
 
-        // If the UKB implementation passed us a stack pointer, update our
-        // debugging state. This is completely optional.
-        if let Some(sp) = stack_pointer {
-            self.debug.set_new_app_stack_min_addr(sp.addr());
-        }
+            // If the UKB implementation passed us a stack pointer, update our
+            // debugging state. This is completely optional.
+            if let Some(sp) = stack_pointer {
+                self.debug.set_new_app_stack_min_addr(sp.addr());
+            }
 
-        switch_reason
+            switch_reason
+        })
     }
 
     fn debug_syscall_count(&self) -> usize {

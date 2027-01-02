@@ -610,7 +610,19 @@ pub trait UserspaceKernelBoundary {
         upcall: process::FunctionCall,
     ) -> Result<(), ()>;
 
-    /// Context switch to a specific process.
+    /// Arrange for a process to execute once the current exception handler
+    /// returns.
+    ///
+    /// # Safety
+    ///
+    /// The MPU must be properly configured for the process being switched to.
+    ///
+    /// `state` must remain valid, and must not be accessed, until the process
+    /// stopped.
+    unsafe fn resume_process(&self, state: &mut Self::StoredState);
+
+    /// Determine why a process stopped, from the handler of the exception which
+    /// stopped it.
     ///
     /// This returns two values in a tuple.
     ///
@@ -627,11 +639,7 @@ pub trait UserspaceKernelBoundary {
     /// will only change memory starting at `accessible_memory_start` and before
     /// `app_brk`. The caller is responsible for guaranteeing that those
     /// pointers are valid for the process.
-    ///
-    /// Calling this function requires that the MPU is properly configured for
-    /// the process being switched to (as specified by a previous call to
-    /// [`UserspaceKernelBoundary::set_process_function`]).
-    unsafe fn switch_to_process(
+    unsafe fn process_stopped(
         &self,
         accessible_memory_start: *const u8,
         app_brk: *const u8,
